@@ -236,6 +236,20 @@ $ sudo mkfs.xfs /dev/ublkb0
 $ sudo mount /dev/ublkb0 /mnt
 ```
 
+### Container Image
+
+`example/Dockerfile` packages a built `ublkpp_disk` with `fio` on Ubuntu 24.04 (the binary needs glibc ≥ 2.38).
+The example is only built with tests enabled, so build without `tools.build:skip_test`, then use the example's
+build directory as the context:
+
+```bash
+conan build -s:h build_type=Debug --build missing .
+docker build --platform linux/amd64 -f example/Dockerfile -t <registry>/ublkpp_disk:<version>-Debug \
+    build/Debug/example
+```
+
+The container needs `--privileged` and the host's `/dev` (for `/dev/ublk-control` and the `/dev/ublkbN` it creates).
+
 ## 🛠️ Development
 
 ### Code Style

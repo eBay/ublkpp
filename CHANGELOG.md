@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.43.0] - Unreleased
 
+### Added
+
+- **`example/Dockerfile`**: a container image of `ublkpp_disk` with `fio`, built from an existing build directory.
+
 ### Changed
 
 - **Requires `craft_client` 0.8.1** (pin `[^0.6]` → `[^0.8.1]`) so consumers on craft_client 0.8 can depend on
