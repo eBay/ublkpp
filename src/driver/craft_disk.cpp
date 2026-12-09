@@ -57,6 +57,18 @@ namespace {
 // ublk speaks in 512-byte sectors regardless of the device's logical block size.
 constexpr uint32_t k_sector_shift = SECTOR_SHIFT;
 
+// The verbs read and write the caller's buffers in place, so only the iovec DESCRIPTORS are copied.
+sisl::sg_list to_sg_list(iovec const* iovecs, uint32_t nr_vecs) {
+    sisl::sg_list sgs;
+    sgs.size = 0;
+    sgs.iovs.reserve(nr_vecs); // inline up to 4; more allocates once instead of growing
+    for (uint32_t i = 0; i < nr_vecs; ++i) {
+        sgs.iovs.push_back(iovecs[i]);
+        sgs.size += iovecs[i].iov_len;
+    }
+    return sgs;
+}
+
 class CraftDisk : public ublk_disk {
 public:
     // `client` is already logged in (so capacity/lba_size are known). `transport` is the opaque cluster handle
@@ -149,12 +161,7 @@ public:
 
         // Copy the iovec DESCRIPTORS into an sg_list before the first co_await. iov_base points into the kernel-
         // mapped ublk IO buffer and stays valid until ublksrv_complete_io, so the client reads/writes it in place.
-        sisl::sg_list sgs;
-        sgs.size = 0;
-        for (uint32_t i = 0; i < nr_vecs; ++i) {
-            sgs.iovs.push_back(iovecs[i]);
-            sgs.size += iovecs[i].iov_len;
-        }
+        auto sgs = to_sg_list(iovecs, nr_vecs);
         uint64_t const len = sgs.size;
 
         // Read everything we need off the queue BEFORE the first co_await: `data` belongs to the queue and must
@@ -181,6 +188,52 @@ public:
         DLOGE("craft io -EIO  [tag:{:#x}] {} addr={} len={} err=[{}]", tag, is_read ? "RD" : "WR", addr, len,
               res.error().message())
         co_return -EIO; // term fenced / no quorum / replica down / timed out -- the error message says which
+    }
+
+    // Blocking IO for the synchronous callers: RAID superblocks (and RAID1's bitmap), read and written while an
+    // array is assembled, before any ublk queue exists -- e.g. a RAID0 striped over one craft disk per partition.
+    // It uses the client's RINGLESS verbs (the blocking tier: they complete on a craft transport thread, never the
+    // caller's) and waits with sync_get, as login does. Do not call it on a ublk queue thread: that queue would
+    // stall for the whole round trip.
+    io_result sync_iov(uint8_t op, iovec* iovecs, uint32_t nr_vecs, off_t addr) noexcept override {
+        if (op == UBLK_IO_OP_FLUSH) return 0; // durable once acked, as in async_iov
+        // TODO: CRAFT zero write, as in async_iov.
+        if (op == UBLK_IO_OP_DISCARD || op == UBLK_IO_OP_WRITE_ZEROES)
+            return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
+        if ((op != UBLK_IO_OP_READ && op != UBLK_IO_OP_WRITE) || addr < 0)
+            return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+
+        bool const is_read = (op == UBLK_IO_OP_READ);
+        try {
+            auto sgs = to_sg_list(iovecs, nr_vecs);
+            uint64_t const len = sgs.size;
+            auto const off = static_cast< uint64_t >(addr);
+            // Nothing to transfer, or past the end of the volume (the kernel bounds async_iov; nothing bounds these
+            // internal callers, and craft_client checks only alignment and len != 0).
+            if (0 == len || off > capacity() || len > capacity() - off) {
+                DLOGE("craft_disk [vol={}] sync {} addr={} len={}: empty or outside the volume ({}B)", _id_str,
+                      is_read ? "RD" : "WR", off, len, capacity())
+                return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+            }
+
+            auto const res = is_read ? sisl::async::sync_get(craft::read(_client, off, len, std::move(sgs)))
+                                     : sisl::async::sync_get(craft::write(_client, off, len, std::move(sgs)));
+            if (res.has_value()) return res.value();
+            if (res.error() == std::make_error_condition(std::errc::invalid_argument)) {
+                DLOGD("craft sync EINVAL {} addr={} len={}", is_read ? "RD" : "WR", off, len)
+                return std::unexpected(std::make_error_condition(std::errc::invalid_argument)); // misaligned
+            }
+            DLOGE("craft_disk [vol={}] sync {} addr={} len={} failed: {}", _id_str, is_read ? "RD" : "WR", off, len,
+                  res.error().message())
+            return std::unexpected(std::make_error_condition(std::errc::io_error));
+        } catch (std::exception const& e) { // LCOV_EXCL_START -- sync_get rethrows what the verb threw; we must not
+            DLOGE("craft_disk [vol={}] sync {} addr={} threw: {}", _id_str, is_read ? "RD" : "WR", addr, e.what())
+        } catch (...) {
+            DLOGE("craft_disk [vol={}] sync {} addr={} threw a non-standard exception", _id_str, is_read ? "RD" : "WR",
+                  addr)
+        }
+        return std::unexpected(std::make_error_condition(std::errc::io_error));
+        // LCOV_EXCL_STOP
     }
 
     void probe_tick(ublksrv_queue const* q) noexcept override {

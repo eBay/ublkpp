@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.43.1] - Unreleased
+
+### Fixed
+
+- **RAID0 over CRAFT disks no longer aborts**: `CraftDisk` implements `sync_iov` with the client's blocking verbs,
+  so a RAID0 can read and write its superblocks on craft legs. Every multi-partition CRAFT volume used to abort on
+  attach in `ublk_disk::sync_iov`. Zero-length, out-of-range and discard/write-zeroes requests are refused.
+
 ## [0.43.0] - Unreleased
 
 ### Added
