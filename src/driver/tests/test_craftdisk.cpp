@@ -374,6 +374,39 @@ TEST(CraftDisk, Raid0OverCraftLegs) {
     EXPECT_EQ(buf, data);
 }
 
+// A CRAFT leg's max_tx comes from its volume and can be smaller than a RAID0 stripe. An IO inside one stripe goes
+// entirely to one leg, so the array must not advertise more than that leg accepts (it used to advertise
+// leg max_tx * legs). An IO of the array's full max_tx, placed inside one stripe, then round-trips on that leg.
+TEST(CraftDisk, Raid0CapsMaxTxToASmallCraftLeg) {
+    constexpr uint32_t k_stripe = 64 * 1024;
+    constexpr uint32_t k_leg_max_tx = 16 * 1024;
+    auto small_leg = [] {
+        return ublkpp::make_craft_disk_local(boost::uuids::random_generator()(), /*n=*/3, k_blk, uint64_t{64} << 20,
+                                             k_leg_max_tx);
+    };
+    std::vector< ublkpp::disk_handle > const legs{small_leg(), small_leg(), small_leg()};
+    auto const leg_max_tx = legs[0]->max_tx();
+    ASSERT_GT(leg_max_tx, 0U);
+    ASSERT_LT(leg_max_tx, k_stripe) << "the leg must take less than one stripe for this test to mean anything";
+
+    auto raid =
+        ublkpp::make_raid0_disk(boost::uuids::random_generator()(), k_stripe, std::vector< ublkpp::disk_handle >(legs));
+    ASSERT_TRUE(raid);
+    EXPECT_EQ(raid->max_tx(), leg_max_tx);
+
+    std::vector< uint8_t > data(raid->max_tx());
+    for (std::size_t i = 0; i < data.size(); ++i)
+        data[i] = static_cast< uint8_t >(i * 13);
+    std::vector< uint8_t > buf(data);
+    iovec iov{.iov_base = buf.data(), .iov_len = buf.size()};
+    auto const w = raid->sync_iov(UBLK_IO_OP_WRITE, &iov, 1, 0); // array offset 0 = the start of leg 0's stripe
+    ASSERT_TRUE(w.has_value()) << w.error().message();
+    std::fill(buf.begin(), buf.end(), 0);
+    auto const r = raid->sync_iov(UBLK_IO_OP_READ, &iov, 1, 0);
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(buf, data);
+}
+
 int main(int argc, char* argv[]) {
     int parsed_argc = argc;
     ::testing::InitGoogleTest(&parsed_argc, argv);

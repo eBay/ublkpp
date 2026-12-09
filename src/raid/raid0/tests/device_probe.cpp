@@ -99,3 +99,101 @@ TEST(Raid0, LegSmallerThanTwoStripesThrows) {
     EXPECT_THROW(ublkpp::make_raid0_disk(boost::uuids::random_generator()(), stripe, std::move(disks)),
                  std::runtime_error);
 }
+
+// ── max_tx: the array must never hand a leg more than the leg's own max_tx ──
+//
+// An L-byte IO can give one leg up to floor(L / stride) * stripe + min(stripe, L % stride) bytes (worst case: it
+// starts on that leg's stripe boundary). The pre-fix cap was leg_max_tx * legs, which is only safe when a leg's
+// max_tx is a whole number of stripes. A CRAFT leg's max_tx comes from its volume and need not be.
+namespace {
+// A fresh leg (no superblock yet) that accepts at most `max_io` bytes per IO.
+std::shared_ptr< ublk_disk > fresh_leg(uint32_t max_io) {
+    auto device =
+        std::make_shared< ::testing::StrictMock< ublkpp::TestDisk > >(TestParams{.capacity = Gi, .max_io = max_io});
+    EXPECT_SB_OP(UBLK_IO_OP_READ, device, false)
+    EXPECT_SB_OP(UBLK_IO_OP_WRITE, device, false)
+    return device;
+}
+
+std::shared_ptr< ublk_disk > raid0_of(size_t legs, uint32_t stripe, uint32_t leg_max_io) {
+    std::vector< std::shared_ptr< ublk_disk > > disks;
+    for (size_t i = 0; i < legs; ++i)
+        disks.push_back(fresh_leg(leg_max_io));
+    return ublkpp::make_raid0_disk(boost::uuids::random_generator()(), stripe, std::move(disks));
+}
+
+// The most bytes any one leg receives from a `len`-byte IO, over every 4 KiB-aligned start across two strides.
+uint64_t worst_leg_share(uint64_t stride, uint32_t stripe, uint64_t len) {
+    uint64_t worst = 0;
+    for (uint64_t addr = 0; addr < 2 * stride; addr += 4 * Ki)
+        for (auto const& [leg, sub] : ublkpp::raid0::merged_subcmds(stride, stripe, addr, len))
+            worst = std::max(worst, sub.second);
+    return worst;
+}
+} // namespace
+
+// A leg max_tx below one stripe: an IO inside a single stripe goes entirely to one leg, so the array can take no
+// more than the leg does (pre-fix: 3 * 16 KiB = 48 KiB).
+TEST(Raid0, MaxTxLegSmallerThanStripe) {
+    auto raid_device = raid0_of(3, 64 * Ki, 16 * Ki);
+    EXPECT_EQ(raid_device->max_tx(), 16 * Ki);
+}
+
+// A leg max_tx that is not a whole number of stripes (pre-fix: 2 * 96 KiB = 192 KiB, which an IO starting on leg
+// 0's stripe boundary splits 128 KiB / 64 KiB). The cap is 1 * stride (128 KiB) + 96 KiB % 64 KiB = 160 KiB.
+TEST(Raid0, MaxTxLegNotStripeMultiple) {
+    auto raid_device = raid0_of(2, 64 * Ki, 96 * Ki);
+    EXPECT_EQ(raid_device->max_tx(), 160 * Ki);
+}
+
+// A leg max_tx that is a whole number of stripes keeps the old cap, leg_max_tx * legs.
+TEST(Raid0, MaxTxLegWholeStripes) {
+    auto raid_device = raid0_of(3, 32 * Ki, 128 * Ki);
+    EXPECT_EQ(raid_device->max_tx(), 384 * Ki);
+}
+
+// For each geometry, an IO of the array's max_tx never hands a leg more than the leg's max_tx, at any 4 KiB-aligned
+// start; and one more sector would, so the cap is as large as it can safely be. Every case stays under the array's
+// 512 KiB default cap, which would otherwise hide the tightness check.
+TEST(Raid0, MaxTxNeverOverfillsALeg) {
+    struct geometry {
+        size_t legs;
+        uint32_t stripe;
+        uint32_t leg_max_io;
+    };
+    for (auto const g :
+         {geometry{3, 64 * Ki, 16 * Ki}, geometry{2, 64 * Ki, 96 * Ki}, geometry{4, 32 * Ki, 40 * Ki},
+          geometry{3, 128 * Ki, 4 * Ki}, geometry{2, 32 * Ki, 100 * Ki}, geometry{4, 16 * Ki, 64 * Ki}}) {
+        SCOPED_TRACE(fmt::format("legs={} stripe={}KiB leg_max_io={}KiB", g.legs, g.stripe / Ki, g.leg_max_io / Ki));
+        auto raid_device = raid0_of(g.legs, g.stripe, g.leg_max_io);
+        uint64_t const stride = static_cast< uint64_t >(g.stripe) * g.legs;
+        uint64_t const max_io = raid_device->max_tx();
+        ASSERT_LT(max_io, 512 * Ki);
+        EXPECT_LE(worst_leg_share(stride, g.stripe, max_io), g.leg_max_io);
+        EXPECT_GT(worst_leg_share(stride, g.stripe, max_io + 512), g.leg_max_io);
+    }
+}
+
+// The cap uses the stripe size from the on-disk superblock, not the caller's. Both legs already carry a 128 KiB
+// stripe superblock while the caller asks for 32 KiB; with 96 KiB legs the cap is 96 KiB. The caller's stripe
+// would give 3 * 64 KiB = 192 KiB, which 128 KiB stripes could land entirely on one leg.
+TEST(Raid0, MaxTxUsesOnDiskStripe) {
+    auto existing_leg = [](uint16_t stripe_off) {
+        auto device = std::make_shared< ::testing::StrictMock< ublkpp::TestDisk > >(
+            TestParams{.capacity = Gi, .max_io = 96 * Ki});
+        // No write expectation: a current-version superblock is loaded as-is.
+        EXPECT_CALL(*device, sync_iov(UBLK_IO_OP_READ, _, _, _))
+            .Times(1)
+            .WillOnce([stripe_off](uint8_t, iovec* iovecs, uint32_t, off_t) -> io_result {
+                auto sb = normal_superblock;
+                sb.fields.stripe_off = htobe16(stripe_off);
+                memcpy(iovecs->iov_base, &sb, sizeof(ublkpp::raid0::SuperBlock));
+                return sizeof(ublkpp::raid0::SuperBlock);
+            });
+        return device;
+    };
+    auto raid_device =
+        ublkpp::make_raid0_disk(boost::uuids::string_generator()(test_uuid), 32 * Ki,
+                                std::vector< std::shared_ptr< ublk_disk > >{existing_leg(0), existing_leg(1)});
+    EXPECT_EQ(raid_device->max_tx(), 96 * Ki);
+}

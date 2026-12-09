@@ -94,6 +94,7 @@ Raid0Disk::Raid0Disk(boost::uuids::uuid const& uuid, uint32_t const stripe_size_
     _direct_io = true;
 
     auto alt_stripe = false;
+    uint64_t min_leg_tx{UINT64_MAX}; // smallest max_tx() of any leg; bounds max_sectors once _stripe_size is final
     our_params.basic.physical_bs_shift = ilog2(stripe_size_bytes);
     our_params.basic.io_opt_shift = ilog2(_stride_width);
     for (auto&& device : disks) {
@@ -102,8 +103,7 @@ Raid0Disk::Raid0Disk(boost::uuids::uuid const& uuid, uint32_t const stripe_size_
             std::min< uint64_t >(our_params.basic.dev_sectors, device->capacity() >> SECTOR_SHIFT);
         our_params.basic.logical_bs_shift =
             std::max(our_params.basic.logical_bs_shift, static_cast< uint8_t >(ilog2(device->block_size())));
-        our_params.basic.max_sectors = std::min(
-            our_params.basic.max_sectors, static_cast< uint32_t >((device->max_tx() >> SECTOR_SHIFT) * disks.size()));
+        min_leg_tx = std::min< uint64_t >(min_leg_tx, device->max_tx());
 
         if (!device->can_discard()) our_params.types &= ~UBLK_PARAM_TYPE_DISCARD;
 
@@ -130,6 +130,16 @@ Raid0Disk::Raid0Disk(boost::uuids::uuid const& uuid, uint32_t const stripe_size_
     _stride_width = static_cast< uint64_t >(_stripe_size) * _stripe_array.size(); // L1: keep uint64_t arithmetic
     // Recompute io_opt_shift to match the corrected stride width.
     our_params.basic.io_opt_shift = ilog2(_stride_width);
+
+    // Cap the array's max IO so no leg is ever handed more than its own max_tx (T). An L-byte IO gives one leg at
+    // most floor(L / stride) * stripe + min(stripe, L % stride) bytes -- the worst case starts on that leg's stripe
+    // boundary -- so the largest L that never exceeds T is floor(T / stripe) * stride + T % stripe. That is
+    // T * legs only when T is a whole number of stripes; a leg whose max_tx is smaller than a stripe, or not a
+    // multiple of it (e.g. a CRAFT leg), would otherwise be sent IOs larger than it accepts. Uses the final
+    // _stripe_size (after any on-disk correction). It grows with T, so the smallest leg's max_tx bounds every leg.
+    auto const max_io_bytes = (min_leg_tx / _stripe_size) * _stride_width + (min_leg_tx % _stripe_size);
+    our_params.basic.max_sectors =
+        static_cast< uint32_t >(std::min< uint64_t >(our_params.basic.max_sectors, max_io_bytes >> SECTOR_SHIFT));
 
     // Finally we'll calculate the volume size as a multiple of the smallest array device
     // and adjust to account for the superblock we will write at the HEAD of each array device.
