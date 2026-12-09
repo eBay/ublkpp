@@ -51,6 +51,9 @@ class Raid0Disk : public ublk_disk {
 
     uint32_t _stripe_size{0};
     uint64_t _stride_width{0}; // L1: widened to uint64_t; large configs (e.g. 128MiB × 64) overflow uint32_t
+    // The max IO this array reported before the per-leg max_tx cap (0.43.1). Its capacity is rounded to it, and a
+    // parent RAID0 rounds its own capacity using it in place of our (capped) max_tx, so nested arrays keep their size.
+    uint64_t _pre_cap_max_tx{0};
 
     io_result __distribute(std::array< StripeAccum, _max_stripe_cnt >& sub_cmds, iovec* iov, uint64_t addr,
                            auto&& func) const;
@@ -103,6 +106,7 @@ Raid0Disk::Raid0Disk(boost::uuids::uuid const& uuid, uint32_t const stripe_size_
 
     auto alt_stripe = false;
     uint64_t min_leg_tx{UINT64_MAX}; // smallest max_tx() of any leg; bounds max_sectors once _stripe_size is final
+    uint64_t min_leg_align_tx{UINT64_MAX}; // the same, but a RAID0 leg counts with its pre-cap max_tx
     our_params.basic.physical_bs_shift = ilog2(stripe_size_bytes);
     our_params.basic.io_opt_shift = ilog2(_stride_width);
     for (auto&& device : disks) {
@@ -112,6 +116,8 @@ Raid0Disk::Raid0Disk(boost::uuids::uuid const& uuid, uint32_t const stripe_size_
         our_params.basic.logical_bs_shift =
             std::max(our_params.basic.logical_bs_shift, static_cast< uint8_t >(ilog2(device->block_size())));
         min_leg_tx = std::min< uint64_t >(min_leg_tx, device->max_tx());
+        auto const* const nested = dynamic_cast< Raid0Disk const* >(device.get());
+        min_leg_align_tx = std::min< uint64_t >(min_leg_align_tx, nested ? nested->_pre_cap_max_tx : device->max_tx());
 
         if (!device->can_discard()) our_params.types &= ~UBLK_PARAM_TYPE_DISCARD;
 
@@ -147,10 +153,13 @@ Raid0Disk::Raid0Disk(boost::uuids::uuid const& uuid, uint32_t const stripe_size_
     // _stripe_size (after any on-disk correction). It grows with T, so the smallest leg's max_tx bounds every leg.
     //
     // The capacity is still rounded (below) to the value max_sectors had before this cap existed,
-    // min(max_sectors, T * legs), so an existing array keeps its size; the cap only limits the IO size. The
-    // superblock check above makes it non-zero.
+    // min(max_sectors, T * legs), so an existing array keeps its size; the cap only limits the IO size. A leg that is
+    // itself a RAID0 counts with the max_tx it had before its own cap (min_leg_align_tx), so a RAID0 nested in a RAID0
+    // keeps its size at any depth. Non-zero: a plain leg passed the superblock check above, and a RAID0 leg's
+    // _pre_cap_max_tx is at least that much.
     uint64_t const capacity_align_sectors =
-        std::min< uint64_t >(our_params.basic.max_sectors, (min_leg_tx >> SECTOR_SHIFT) * _stripe_array.size());
+        std::min< uint64_t >(our_params.basic.max_sectors, (min_leg_align_tx >> SECTOR_SHIFT) * _stripe_array.size());
+    _pre_cap_max_tx = capacity_align_sectors << SECTOR_SHIFT;
     auto const max_io_bytes = (min_leg_tx / _stripe_size) * _stride_width + (min_leg_tx % _stripe_size);
     our_params.basic.max_sectors =
         static_cast< uint32_t >(std::min< uint64_t >(our_params.basic.max_sectors, max_io_bytes >> SECTOR_SHIFT));

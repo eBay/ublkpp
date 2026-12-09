@@ -122,6 +122,21 @@ std::shared_ptr< ublk_disk > raid0_of(size_t legs, uint32_t stripe, uint32_t leg
     return ublkpp::make_raid0_disk(boost::uuids::random_generator()(), stripe, std::move(disks));
 }
 
+// A leg that accepts any sync IO: reads return zeros (so every superblock reads as fresh) and writes succeed. Used
+// where a nested array's superblock IO passes through to the leaves, which exact-call expectations can't follow.
+std::shared_ptr< ublk_disk > lenient_leg(uint64_t capacity, uint32_t max_io) {
+    auto device =
+        std::make_shared< ::testing::NiceMock< ublkpp::TestDisk > >(TestParams{.capacity = capacity, .max_io = max_io});
+    ON_CALL(*device, sync_iov(_, _, _, _))
+        .WillByDefault([](uint8_t op, iovec* iovecs, uint32_t nr_vecs, off_t) -> io_result {
+            if (UBLK_IO_OP_READ == op)
+                for (uint32_t i = 0; i < nr_vecs; ++i)
+                    memset(iovecs[i].iov_base, 0, iovecs[i].iov_len);
+            return ublkpp::iovec_len(iovecs, iovecs + nr_vecs);
+        });
+    return device;
+}
+
 // The most bytes any one leg receives from a `len`-byte IO, over every 4 KiB-aligned start across two strides.
 uint64_t worst_leg_share(uint64_t stride, uint32_t stripe, uint64_t len) {
     uint64_t worst = 0;
@@ -154,6 +169,28 @@ TEST(Raid0, MaxTxCapKeepsCapacity) {
     auto raid_device = raid0_of(2, 64 * Ki, 96 * Ki);
     EXPECT_EQ(raid_device->max_tx(), 160 * Ki);
     EXPECT_EQ(raid_device->capacity(), 2 * Gi - 128 * Ki);
+}
+
+// The same holds for a RAID0 whose legs are RAID0s: the parent rounds its capacity using each child's pre-cap max
+// IO (192 KiB), not the child's capped max IO (160 KiB). Each child: 2 x (1 GiB + 128 KiB) legs with 64 KiB stripes
+// is (1 GiB + 64 KiB) * 2 = 2 GiB + 128 KiB, rounded to 192 KiB = 2 GiB + 64 KiB. The parent of three children:
+// (2 GiB + 64 KiB - 64 KiB superblock stripe) * 3 = 6 GiB, rounded to min(512 KiB, 192 KiB * 3) = 512 KiB, so it
+// stays 6 GiB. Rounding with the children's capped 160 KiB (to 480 KiB) would give 6 GiB - 96 KiB.
+TEST(Raid0, MaxTxCapKeepsNestedCapacity) {
+    constexpr uint32_t k_stripe = 64 * Ki;
+    auto child = [] {
+        auto disks = std::vector< std::shared_ptr< ublk_disk > >{lenient_leg(Gi + 128 * Ki, 96 * Ki),
+                                                                 lenient_leg(Gi + 128 * Ki, 96 * Ki)};
+        auto raid = ublkpp::make_raid0_disk(boost::uuids::random_generator()(), k_stripe, std::move(disks));
+        EXPECT_EQ(raid->max_tx(), 160 * Ki);
+        EXPECT_EQ(raid->capacity(), 2 * Gi + 64 * Ki);
+        return raid;
+    };
+    auto parent = ublkpp::make_raid0_disk(boost::uuids::random_generator()(), k_stripe,
+                                          std::vector< std::shared_ptr< ublk_disk > >{child(), child(), child()});
+    EXPECT_EQ(parent->capacity(), 6 * Gi);
+    // The parent's own cap comes from the children's real max IO: 2 * 192 KiB + 160 KiB % 64 KiB = 416 KiB.
+    EXPECT_EQ(parent->max_tx(), 416 * Ki);
 }
 
 // A leg max_tx that is a whole number of stripes keeps the old cap, leg_max_tx * legs.
