@@ -146,6 +146,16 @@ TEST(Raid0, MaxTxLegNotStripeMultiple) {
     EXPECT_EQ(raid_device->max_tx(), 160 * Ki);
 }
 
+// Lowering the max IO must not shrink the array: the capacity is still rounded to the pre-cap max_sectors
+// (leg max_tx * legs = 192 KiB here), so an existing array keeps every block it had. 2 x 1 GiB legs with 64 KiB
+// stripes give (1 GiB - 64 KiB superblock stripe) * 2 = 2 GiB - 128 KiB, a multiple of 192 KiB. Rounding to the new
+// 160 KiB cap instead would give 2 GiB - 192 KiB and cut 64 KiB off the end.
+TEST(Raid0, MaxTxCapKeepsCapacity) {
+    auto raid_device = raid0_of(2, 64 * Ki, 96 * Ki);
+    EXPECT_EQ(raid_device->max_tx(), 160 * Ki);
+    EXPECT_EQ(raid_device->capacity(), 2 * Gi - 128 * Ki);
+}
+
 // A leg max_tx that is a whole number of stripes keeps the old cap, leg_max_tx * legs.
 TEST(Raid0, MaxTxLegWholeStripes) {
     auto raid_device = raid0_of(3, 32 * Ki, 128 * Ki);
