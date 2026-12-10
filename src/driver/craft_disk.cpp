@@ -204,6 +204,18 @@ public:
                 }
                 continue; // relogged in (or the hold ended before we got to it): check again, then issue
             }
+            // Each attempt gets its own copy of the descriptors; they all point at the same ublk buffer. Copied
+            // before the attempt is counted, and without letting a throw out: a retry runs in a verb's completion,
+            // under the transport's noexcept boundary, and an attempt counted but never issued would keep any
+            // re-login from ever seeing the client quiet.
+            sisl::sg_list attempt;
+            try {
+                attempt = sgs;
+            } catch (...) {
+                DLOGE("craft io -EIO  [tag:{:#x}] {} addr={} len={}: cannot copy the descriptors", tag,
+                      is_read ? "RD" : "WR", addr, len)
+                co_return -EIO;
+            }
             // Dekker with relogin(): it raises _holding and then waits for _inflight to drain, so either it sees
             // this verb counted or this verb sees the hold. Both seq_cst.
             _inflight.fetch_add(1, std::memory_order_seq_cst);
@@ -212,9 +224,7 @@ public:
                 continue;
             }
             // Await the verb directly (see the on-ring completion note above): runs inline to its first suspension,
-            // puts its legs on `ring`, and resumes here on this queue's thread when the reply CQEs finish it. Each
-            // attempt gets its own copy of the descriptors; they all point at the same ublk buffer.
-            auto attempt = sgs;
+            // puts its legs on `ring`, and resumes here on this queue's thread when the reply CQEs finish it.
             auto const res = is_read ? co_await craft::read(_client, ring, addr, len, std::move(attempt))
                                      : co_await craft::write(_client, ring, addr, len, std::move(attempt));
 
