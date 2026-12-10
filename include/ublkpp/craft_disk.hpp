@@ -87,7 +87,8 @@ std::error_condition set_relogin_policy(ublk_disk& disk, relogin_policy policy);
 uint64_t relogins(ublk_disk const& disk);
 
 // One entry per member slot: the member's id and whether it has caught up (serves reads for everything it should).
-// Empty if `disk` is not a craft disk. For resync status reporting.
+// Empty if `disk` is not a craft disk. For resync status reporting. Waits for a re-login's login or a member swap in
+// progress (both replace what it reads), as the disk's metrics do.
 struct member_state {
     craft::peer_id_t id;
     bool caught_up{false};

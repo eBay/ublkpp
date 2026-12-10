@@ -380,29 +380,31 @@ TEST(CraftDisk, SessionEndedPolicyDeclinesFailsTheIOAndKeepsTheOtherOwner) {
 
 namespace {
 // One blk-mq queue: its own MockUblksrv (its own io_uring) on its own thread, over the SHARED disk, like a ublk queue
-// thread. It keeps reaping its ring whenever it waits -- a real queue loop does, and a re-login needs the client's
-// leftover legs on every ring to finish.
+// thread. It keeps reaping its ring whenever it waits for completions -- a real queue loop does, and a re-login needs
+// the client's leftover legs on every ring to finish.
 struct queue_run {
-    int writes_before{0}; // phase 1 completions > 0
-    int writes_after{0};  // phase 2 completions > 0
-    int reads_ok{0};      // phase 3 blocks that read back
+    int writes_before{0}; // phase 1: completed before the session ended
+    int writes_during{0}; // phase 2: in flight as it ended
+    int writes_after{0};  // phase 3: issued after it ended
+    int reads_ok{0};      // every phase's blocks that read back
     int errors{0};
 };
 
-void run_queue(std::shared_ptr< ublkpp::ublk_disk > disk, int qi, int n, std::atomic< int >& phase,
-               std::barrier<>& ready, queue_run& out) {
+void run_queue(std::shared_ptr< ublkpp::ublk_disk > disk, int qi, int n, std::barrier<>& step, queue_run& out) {
     ublkpp::MockUblksrv mock(disk, /*q_depth=*/n, /*nr_queues=*/1);
     auto const blk = [&](int phase_no, int i) { return static_cast< uint64_t >(phase_no * 1000 + qi * n + i); };
     auto const pattern = [&](int phase_no, int i) { return static_cast< uint8_t >(0x20 * phase_no + qi * n + i); };
-    auto const issue_writes = [&](int phase_no) {
+    auto const submit_writes = [&](int phase_no) {
         for (int i = 0; i < n; ++i) {
             auto* buf = static_cast< uint8_t* >(mock.io_buf(i));
             std::memset(buf, pattern(phase_no, i), k_rl_page);
             if (!mock.submit_io(i, UBLK_IO_OP_WRITE, blk(phase_no, i) * k_rl_sectors, k_rl_sectors, buf)) ++out.errors;
         }
+    };
+    auto const reap_writes = [&] {
         int ok = 0;
-        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
         int done = 0;
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
         while (done < n && std::chrono::steady_clock::now() < deadline) {
             for (auto const& c : mock.poll(n - done, std::chrono::milliseconds{50})) {
                 ++done;
@@ -411,18 +413,18 @@ void run_queue(std::shared_ptr< ublkpp::ublk_disk > disk, int qi, int n, std::at
         }
         return ok;
     };
-    auto const wait_phase = [&](int want) {
-        while (phase.load() < want)
-            (void)mock.poll(1 << 20, std::chrono::milliseconds{2}); // keep reaping, like a queue loop
-    };
 
-    out.writes_before = issue_writes(1);
-    ready.arrive_and_wait();
-    wait_phase(2); // the session ends meanwhile
-    out.writes_after = issue_writes(2);
-    ready.arrive_and_wait();
-    wait_phase(3);
-    for (int phase_no : {1, 2}) {
+    submit_writes(1);
+    out.writes_before = reap_writes();
+    step.arrive_and_wait(); // 1: the first session's writes are done everywhere
+    submit_writes(2);
+    step.arrive_and_wait(); // 2: these are in flight everywhere; the session ends now, while every queue reaps
+    out.writes_during = reap_writes();
+    step.arrive_and_wait(); // 3
+    submit_writes(3);
+    out.writes_after = reap_writes();
+    step.arrive_and_wait(); // 4
+    for (int phase_no : {1, 2, 3}) {
         for (int i = 0; i < n; ++i) {
             auto* buf = static_cast< uint8_t* >(mock.io_buf(i));
             std::memset(buf, 0, k_rl_page);
@@ -439,9 +441,10 @@ void run_queue(std::shared_ptr< ublkpp::ublk_disk > disk, int qi, int n, std::at
 }
 } // namespace
 
-// blk-mq: the session ends while several queues -- each its own ring and thread -- have writes in flight. ONE
-// re-login serves them all: the policy is asked once, every queue's held writes wake on that queue's own ring and
-// complete, and everything written before and after reads back.
+// blk-mq: the session ends while several queues -- each its own ring and thread -- have writes in flight, and more
+// come after. ONE re-login serves them all: the policy is asked once, every write that hit the ended session wakes on
+// its own queue's ring and is issued again, and everything written before, during and after reads back. A write in
+// flight as the session ended completes in it, or is held and issued again in the new one: either way it succeeds.
 TEST(CraftDisk, SessionEndedAcrossQueuesOneReloginServesThemAll) {
     constexpr int k_queues = 4;
     constexpr int k_depth = 8;
@@ -455,26 +458,26 @@ TEST(CraftDisk, SessionEndedAcrossQueuesOneReloginServesThemAll) {
         return true;
     }));
 
-    std::atomic< int > phase{1};
-    std::barrier<> ready{k_queues + 1};
+    std::barrier<> step{k_queues + 1};
     std::vector< queue_run > runs(k_queues);
     std::vector< std::thread > threads;
     for (int qi = 0; qi < k_queues; ++qi)
-        threads.emplace_back(run_queue, disk, qi, k_depth, std::ref(phase), std::ref(ready), std::ref(runs[qi]));
+        threads.emplace_back(run_queue, disk, qi, k_depth, std::ref(step), std::ref(runs[qi]));
 
-    ready.arrive_and_wait(); // phase 1 done everywhere
+    step.arrive_and_wait(); // 1: phase 1 done everywhere
+    step.arrive_and_wait(); // 2: phase 2 submitted everywhere, not reaped
     auto rival = end_session(cluster);
-    phase.store(2);
-    ready.arrive_and_wait(); // phase 2 done everywhere
-    phase.store(3);
+    step.arrive_and_wait(); // 3: phase 2 done everywhere
+    step.arrive_and_wait(); // 4: phase 3 done everywhere
     for (auto& t : threads)
         t.join();
 
     for (int qi = 0; qi < k_queues; ++qi) {
         EXPECT_EQ(runs[qi].errors, 0) << "queue " << qi;
         EXPECT_EQ(runs[qi].writes_before, k_depth) << "queue " << qi;
-        EXPECT_EQ(runs[qi].writes_after, k_depth) << "queue " << qi << ": held writes completed in the new session";
-        EXPECT_EQ(runs[qi].reads_ok, 2 * k_depth) << "queue " << qi;
+        EXPECT_EQ(runs[qi].writes_during, k_depth) << "queue " << qi << ": in flight as the session ended";
+        EXPECT_EQ(runs[qi].writes_after, k_depth) << "queue " << qi;
+        EXPECT_EQ(runs[qi].reads_ok, 3 * k_depth) << "queue " << qi;
     }
     EXPECT_EQ(asked.load(), 1) << "one re-login for every queue";
     EXPECT_EQ(ublkpp::craft_disk::relogins(*disk), 1u);
@@ -527,14 +530,30 @@ TEST(CraftDisk, ReplaceMemberWhileAReloginHoldsIO) {
     auto disk = ublkpp::make_craft_disk_local(cluster, vol);
     std::atomic< int > asked{0};
     std::atomic< bool > go{false};
+    std::atomic< bool > answered{false};
     // Holds the re-login at the policy, with the IO held, until the test lets it go.
     ASSERT_FALSE(ublkpp::craft_disk::set_relogin_policy(*disk, [&] {
         ++asked;
         while (!go.load())
             std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        answered.store(true);
         return true;
     }));
     ublkpp::MockUblksrv mock(disk, /*q_depth=*/4, /*nr_queues=*/1);
+    // On any way out, a fatal assertion's too: let the policy go and wait until it has answered, reaping the held IO
+    // meanwhile, before the ring and what the policy captured are destroyed (~CraftDisk then joins a finished thread).
+    struct release_on_exit {
+        std::atomic< int >& asked;
+        std::atomic< bool >& go;
+        std::atomic< bool >& answered;
+        ublkpp::MockUblksrv& mock;
+        ~release_on_exit() {
+            go.store(true);
+            for (int i = 0; i < 5000 && asked.load() > 0 && !answered.load(); ++i)
+                (void)mock.poll(1 << 20, std::chrono::milliseconds{2});
+            (void)mock.poll(1 << 20, std::chrono::milliseconds{100});
+        }
+    } const release{asked, go, answered, mock};
 
     EXPECT_GT(write_block(mock, 0, 0, 0x81), 0);
     auto rival = end_session(cluster);

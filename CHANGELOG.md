@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Requires `craft_client` 0.9.0** (`[^0.9.0]`) for `craft::detached_legs` and logging in again on live rings.
 - `craft_disk::replace_member` waits for a re-login's login to finish (craft: not concurrent with login).
+- `craft_disk::member_states` and the disk's metrics wait for a re-login's login or a member swap in progress: both
+  replace the client's route they read.
 
 ## [0.43.0] - Unreleased
 
