@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.44.0] - Unreleased
+
+### Added
+
+- **A craft disk logs in again when its session ends under it.** `craft_disk::set_relogin_policy(disk, policy)`:
+  when a verb fails `STALE_TERM` (a lease logout, a stand-in, or another client's login), the disk holds new and
+  failed IO, waits until the client is quiet, asks `policy`, logs in again with its token, and issues the held IO
+  in the new session. The application sees no error. If the policy declines, the login fails, or the client does
+  not go quiet within 30 s, the held IO fails EIO, and for 5 s a `STALE_TERM` fails at once. Without a policy
+  (the default) nothing changes. `craft_disk::relogins(disk)` counts successful re-logins.
+- `make_craft_disk_local(cluster, vol_id, ...)`: a craft disk over an in-process cluster the caller built, so
+  several clients can share it.
+
+### Changed
+
+- **Requires `craft_client` 0.9.0** (`[^0.9.0]`) for `craft::detached_legs` and logging in again on live rings.
+- `craft_disk::replace_member` waits for a re-login's login to finish (craft: not concurrent with login).
+
 ## [0.43.0] - Unreleased
 
 ### Added

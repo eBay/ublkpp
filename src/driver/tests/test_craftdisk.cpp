@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -13,6 +14,10 @@
 #include <boost/uuid/uuid_io.hpp>
 #include <sisl/logging/logging.h>
 #include <sisl/options/options.h>
+
+#include <craft/client.hpp>
+#include <craft/local.hpp>
+#include <sisl/async/light_task.hpp>
 
 #include "ublkpp/craft_disk.hpp"
 #include "ublkpp/lib/ublk_disk.hpp"
@@ -269,4 +274,105 @@ TEST(CraftDiskMetrics, ADiskWithAParentIdRegistersItsGauges) {
         EXPECT_TRUE(has_entity());
     }
     EXPECT_FALSE(has_entity()) << "deregistered with the disk";
+}
+
+// ── re-login: a session that ends under the device ──
+
+namespace {
+constexpr uint32_t k_rl_page = 4096;
+constexpr uint32_t k_rl_sectors = k_rl_page / 512;
+constexpr uint64_t k_rl_capacity = uint64_t{64} << 20;
+constexpr uint64_t k_rival_token = 0xBADC0DEULL;
+
+// Another client logs in to the same in-process cluster: the disk's session ends, and its next op fails STALE_TERM
+// (a lease logout or a stand-in looks the same to the disk).
+craft::client_handle end_session(craft::local_cluster_handle const& cluster) {
+    auto rival = craft::make_client(craft::backends(cluster));
+    EXPECT_TRUE(sisl::async::sync_get(craft::login(rival, k_rival_token)).has_value());
+    return rival;
+}
+
+int write_block(ublkpp::MockUblksrv& mock, int tag, uint64_t blk, uint8_t pattern) {
+    auto* buf = static_cast< uint8_t* >(mock.io_buf(tag));
+    std::memset(buf, pattern, k_rl_page);
+    EXPECT_TRUE(mock.submit_io(tag, UBLK_IO_OP_WRITE, blk * k_rl_sectors, k_rl_sectors, buf).has_value());
+    auto const c = mock.poll(1, std::chrono::milliseconds{10000});
+    EXPECT_EQ(c.size(), 1u);
+    return c.empty() ? 0 : c.front().result;
+}
+
+bool block_reads_back(ublkpp::MockUblksrv& mock, int tag, uint64_t blk, uint8_t pattern) {
+    auto* buf = static_cast< uint8_t* >(mock.io_buf(tag));
+    std::memset(buf, 0, k_rl_page);
+    EXPECT_TRUE(mock.submit_io(tag, UBLK_IO_OP_READ, blk * k_rl_sectors, k_rl_sectors, buf).has_value());
+    auto const c = mock.poll(1, std::chrono::milliseconds{10000});
+    if (c.size() != 1 || c.front().result <= 0) return false;
+    std::vector< uint8_t > const want(k_rl_page, pattern);
+    return std::memcmp(buf, want.data(), k_rl_page) == 0;
+}
+} // namespace
+
+// With a policy that allows it, the IO that hit the ended session is held, the disk logs in again, and the IO
+// completes in the new session: the application sees no error.
+TEST(CraftDisk, SessionEndedLogsInAgainAndIssuesTheHeldIO) {
+    auto const vol = boost::uuids::random_generator()();
+    auto cluster = craft::make_local_cluster(vol, 3, k_rl_page, k_rl_capacity);
+    auto disk = ublkpp::make_craft_disk_local(cluster, vol);
+    std::atomic< int > asked{0};
+    ASSERT_FALSE(ublkpp::craft_disk::set_relogin_policy(*disk, [&] { return ++asked, true; }));
+    ublkpp::MockUblksrv mock(disk, /*q_depth=*/4, /*nr_queues=*/1);
+
+    EXPECT_GT(write_block(mock, 0, 0, 0x31), 0);
+    auto rival = end_session(cluster);
+
+    EXPECT_GT(write_block(mock, 1, 1, 0x32), 0) << "held, then written in the new session";
+    EXPECT_EQ(asked.load(), 1);
+    EXPECT_EQ(ublkpp::craft_disk::relogins(*disk), 1u);
+    EXPECT_TRUE(block_reads_back(mock, 2, 0, 0x31)) << "the first session's write";
+    EXPECT_TRUE(block_reads_back(mock, 3, 1, 0x32)) << "the held write";
+
+    (void)mock.poll(1 << 20, std::chrono::milliseconds{100});
+}
+
+// Without a policy nothing changes: the ended session fails the IO with EIO, as before.
+TEST(CraftDisk, SessionEndedWithoutAPolicyFailsTheIO) {
+    auto const vol = boost::uuids::random_generator()();
+    auto cluster = craft::make_local_cluster(vol, 3, k_rl_page, k_rl_capacity);
+    auto disk = ublkpp::make_craft_disk_local(cluster, vol);
+    ublkpp::MockUblksrv mock(disk, /*q_depth=*/4, /*nr_queues=*/1);
+
+    EXPECT_GT(write_block(mock, 0, 0, 0x41), 0);
+    auto rival = end_session(cluster);
+    EXPECT_EQ(write_block(mock, 1, 1, 0x42), -EIO);
+    EXPECT_EQ(ublkpp::craft_disk::relogins(*disk), 0u);
+
+    (void)mock.poll(1 << 20, std::chrono::milliseconds{100});
+}
+
+// A policy that declines (another host owns the volume now) fails the held IO, and does not take the volume back:
+// the other client keeps its session. Within the backoff, the next STALE_TERM fails at once without asking again.
+TEST(CraftDisk, SessionEndedPolicyDeclinesFailsTheIOAndKeepsTheOtherOwner) {
+    auto const vol = boost::uuids::random_generator()();
+    auto cluster = craft::make_local_cluster(vol, 3, k_rl_page, k_rl_capacity);
+    auto disk = ublkpp::make_craft_disk_local(cluster, vol);
+    std::atomic< int > asked{0};
+    ASSERT_FALSE(ublkpp::craft_disk::set_relogin_policy(*disk, [&] { return ++asked, false; }));
+    ublkpp::MockUblksrv mock(disk, /*q_depth=*/4, /*nr_queues=*/1);
+
+    EXPECT_GT(write_block(mock, 0, 0, 0x51), 0);
+    auto rival = end_session(cluster);
+    EXPECT_EQ(write_block(mock, 1, 1, 0x52), -EIO);
+    EXPECT_EQ(asked.load(), 1);
+    EXPECT_EQ(write_block(mock, 2, 2, 0x53), -EIO);
+    EXPECT_EQ(asked.load(), 1) << "within the backoff: not asked again";
+    EXPECT_EQ(ublkpp::craft_disk::relogins(*disk), 0u);
+
+    auto b = std::vector< uint8_t >(k_rl_page, 0x54);
+    sisl::sg_list sg;
+    sg.size = b.size();
+    sg.iovs.push_back(iovec{b.data(), b.size()});
+    EXPECT_TRUE(sisl::async::sync_get(craft::write(rival, 3 * k_rl_page, k_rl_page, sg)).has_value())
+        << "the other client still owns the volume";
+
+    (void)mock.poll(1 << 20, std::chrono::milliseconds{100});
 }

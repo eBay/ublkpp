@@ -4,9 +4,18 @@
 #include <bit>
 #include <cerrno>
 #include <cstddef>
+#include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
+
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+#include <liburing.h>
 
 #include <boost/uuid/uuid_io.hpp>
 #include <sisl/logging/logging.h>
@@ -19,6 +28,7 @@
 #include <craft/local.hpp>  // make_local_cluster + backends
 #include <craft/tcp.hpp>    // make_tcp_cluster + backends
 
+#include <sisl/async/cqe_state.hpp>  // cqe_awaitable: a held IO waits on its own ring for the re-login's outcome
 #include <sisl/async/light_task.hpp> // sisl::async::sync_get (login off the reactor)
 
 #include "lib/common.hpp"  // ilog2, SECTOR_SHIFT
@@ -68,10 +78,11 @@ public:
 
     // A non-empty `parent_id` (the volume) turns on this disk's Prometheus metrics, as for RAID1.
     CraftDisk(std::shared_ptr< void > transport, craft::client_handle client, craft::volume_id_t vol_id,
-              backend_maker make_backend, std::string const& parent_id = {}) :
+              uint64_t client_token, backend_maker make_backend, std::string const& parent_id = {}) :
             ublk_disk(),
             _transport(std::move(transport)),
             _client(std::move(client)),
+            _token(client_token),
             _make_backend(std::move(make_backend)),
             _id_str(boost::uuids::to_string(vol_id)) {
         if (!_client) throw std::runtime_error("craft_disk: null client");
@@ -117,7 +128,16 @@ public:
               p.basic.max_sectors, craft::term(_client))
     }
 
-    ~CraftDisk() override = default;
+    ~CraftDisk() override {
+        // A re-login still running owns a gate held IO waits on; the target drains its IO before dropping the disk,
+        // so by now nothing waits, but the thread may still be finishing.
+        std::thread t;
+        {
+            std::lock_guard lk{_relogin_mtx};
+            t = std::move(_relogin_thread);
+        }
+        if (t.joinable()) t.join();
+    }
 
     std::string id() const noexcept override { return _id_str; }
 
@@ -165,22 +185,60 @@ public:
         auto* const ring = q->ring_ptr;
 
         DLOGT("craft io start [tag:{:#x}] {} addr={} len={}", tag, is_read ? "RD" : "WR", addr, len)
-        // Await the verb directly (see the on-ring completion note above): runs inline to its first suspension,
-        // puts its legs on `ring`, and resumes here on this queue's thread when the reply CQEs finish it.
-        auto const res = is_read ? co_await craft::read(_client, ring, addr, len, std::move(sgs))
-                                 : co_await craft::write(_client, ring, addr, len, std::move(sgs));
+        // A session that ends under us (STALE_TERM: a lease logout, a stand-in, another client's login) is
+        // re-established in place when the caller's policy allows it (set_relogin_policy): the IO is held, the
+        // client logs in again once it is quiet, and the IO is issued again in the new session. See relogin().
+        int retries = 0;
+        for (;;) {
+            if (_holding.load(std::memory_order_seq_cst)) {
+                auto const held = co_await hold(ring);
+                if (held == hold_outcome::failed) {
+                    DLOGE("craft io -EIO  [tag:{:#x}] {} addr={} len={}: the session ended and was not re-established",
+                          tag, is_read ? "RD" : "WR", addr, len)
+                    co_return -EIO;
+                }
+                if (held == hold_outcome::no_sqe) {
+                    DLOGE("craft io -EIO  [tag:{:#x}] {} addr={} len={}: no SQE to wait for the re-login", tag,
+                          is_read ? "RD" : "WR", addr, len)
+                    co_return -EIO;
+                }
+                continue; // relogged in (or the hold ended before we got to it): check again, then issue
+            }
+            // Dekker with relogin(): it raises _holding and then waits for _inflight to drain, so either it sees
+            // this verb counted or this verb sees the hold. Both seq_cst.
+            _inflight.fetch_add(1, std::memory_order_seq_cst);
+            if (_holding.load(std::memory_order_seq_cst)) {
+                _inflight.fetch_sub(1, std::memory_order_seq_cst);
+                continue;
+            }
+            // Await the verb directly (see the on-ring completion note above): runs inline to its first suspension,
+            // puts its legs on `ring`, and resumes here on this queue's thread when the reply CQEs finish it. Each
+            // attempt gets its own copy of the descriptors; they all point at the same ublk buffer.
+            auto attempt = sgs;
+            auto const res = is_read ? co_await craft::read(_client, ring, addr, len, std::move(attempt))
+                                     : co_await craft::write(_client, ring, addr, len, std::move(attempt));
+            _inflight.fetch_sub(1, std::memory_order_seq_cst);
 
-        if (res.has_value()) {
-            DLOGT("craft io done  [tag:{:#x}] {} result={}", tag, is_read ? "RD" : "WR", res.value())
-            co_return static_cast< int >(res.value());
+            if (res.has_value()) {
+                DLOGT("craft io done  [tag:{:#x}] {} result={}", tag, is_read ? "RD" : "WR", res.value())
+                co_return static_cast< int >(res.value());
+            }
+            if (res.error() == std::make_error_condition(std::errc::invalid_argument)) {
+                DLOGD("craft io EINVAL [tag:{:#x}] {} addr={} len={}", tag, is_read ? "RD" : "WR", addr, len)
+                co_return -EINVAL; // misaligned addr/len
+            }
+            // Issue it again after a re-login: one this failure started, or one already holding (the session's
+            // other ops fail as it ends, not all with STALE_TERM). Bounded, so a session that keeps ending fails.
+            if (retries < k_relogin_retries && relogin_pending(res.error())) {
+                ++retries;
+                DLOGD("craft io held [tag:{:#x}] {} addr={} len={} err=[{}]: re-login pending", tag,
+                      is_read ? "RD" : "WR", addr, len, res.error().message())
+                continue;
+            }
+            DLOGE("craft io -EIO  [tag:{:#x}] {} addr={} len={} err=[{}]", tag, is_read ? "RD" : "WR", addr, len,
+                  res.error().message())
+            co_return -EIO; // term fenced / no quorum / replica down / timed out -- the error message says which
         }
-        if (res.error() == std::make_error_condition(std::errc::invalid_argument)) {
-            DLOGD("craft io EINVAL [tag:{:#x}] {} addr={} len={}", tag, is_read ? "RD" : "WR", addr, len)
-            co_return -EINVAL; // misaligned addr/len
-        }
-        DLOGE("craft io -EIO  [tag:{:#x}] {} addr={} len={} err=[{}]", tag, is_read ? "RD" : "WR", addr, len,
-              res.error().message())
-        co_return -EIO; // term fenced / no quorum / replica down / timed out -- the error message says which
     }
 
     void probe_tick(ublksrv_queue const* q) noexcept override {
@@ -191,8 +249,17 @@ public:
         // not per queue, so with several idle queues whichever gets there first fires the leg on its own ring and
         // the rest find it already outstanding. A null ring is craft's blocking tier (the ringless overload
         // passes exactly that), so a caller without a queue still drives liveness, just off-ring.
+        // Not while a re-login holds IO: the client must stay quiet until it logs in again.
+        if (_holding.load(std::memory_order_seq_cst)) return;
         craft::drive_keepalives(_client, q ? q->ring_ptr : nullptr);
     }
+
+    void set_relogin_policy(craft_disk::relogin_policy policy) {
+        std::lock_guard lk{_relogin_mtx};
+        _policy = std::move(policy);
+    }
+
+    uint64_t relogins() const { return _relogins.load(std::memory_order_relaxed); }
 
     std::error_condition replace_member(craft::peer_id_t const& old_id, craft::replica_endpoint const& member) {
         // Validate against the client's members BEFORE building a backend: the TCP maker re-points the transport's
@@ -214,6 +281,8 @@ public:
             return std::make_error_condition(std::errc::invalid_argument);
         }
         if (!backend) return std::make_error_condition(std::errc::operation_not_supported);
+        // Not concurrently with a re-login's login (craft's contract): wait for it.
+        std::lock_guard admin{_admin_mtx};
         auto const err = craft::replace_member(_client, old_id, std::move(backend));
         if (err) {
             DLOGW("craft_disk [vol={}] replace member {} -> {} ({}) failed: {}", _id_str,
@@ -246,12 +315,148 @@ public:
     }
 
 private:
+    // ── re-login: re-establish a session that ended under the device, without failing its IO ──
+    //
+    // A verb fails STALE_TERM -> relogin_pending() raises _holding and starts relogin() on its own thread. From then
+    // on async_iov issues nothing: new IO and the IO that failed wait in hold(), each on its own queue's ring.
+    // relogin() waits until the client is quiet (no verb running, no detached leg; the queues keep reaping), asks the
+    // policy, logs in, then lowers _holding and writes the gate's eventfd. Every held IO wakes on its own queue thread
+    // and is issued again in the new session -- a write too: the login that ended the old session kept it or declared
+    // it Empty, so writing it again is a plain retry. Without a policy, or when it declines or the login fails, the
+    // held IO fails EIO, and for k_relogin_backoff a STALE_TERM fails at once instead of starting another try.
+    static constexpr int k_relogin_retries = 2;
+    static constexpr auto k_quiet_timeout = std::chrono::seconds{30};
+    static constexpr auto k_relogin_backoff = std::chrono::seconds{5};
+
+    // One re-login's outcome. Held IO polls fd on its own ring; relogin() sets ok, then writes fd once (it stays
+    // readable, so a poll added after the write completes at once). The last holder closes it.
+    struct relogin_gate {
+        int fd{-1};
+        std::atomic< bool > ok{false};
+        relogin_gate() : fd(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {}
+        ~relogin_gate() {
+            if (fd >= 0) ::close(fd);
+        }
+        relogin_gate(relogin_gate const&) = delete;
+        relogin_gate& operator=(relogin_gate const&) = delete;
+    };
+
+    enum class hold_outcome { relogged_in, failed, no_sqe };
+
+    // Wait on this queue's ring until the current re-login ends. relogged_in also when there is none any more.
+    sisl::async::light_task< hold_outcome > hold(::io_uring* ring) {
+        std::shared_ptr< relogin_gate > gate;
+        {
+            std::lock_guard lk{_relogin_mtx};
+            gate = _gate;
+        }
+        if (!gate) co_return hold_outcome::relogged_in; // it ended between the check and here
+        auto* sqe = ::io_uring_get_sqe(ring);
+        if (!sqe) {
+            (void)::io_uring_submit(ring);
+            sqe = ::io_uring_get_sqe(ring);
+        }
+        if (!sqe) co_return hold_outcome::no_sqe;
+        sisl::async::cqe_awaitable ev;
+        ::io_uring_prep_poll_add(sqe, gate->fd, POLLIN);
+        ::io_uring_sqe_set_data64(sqe, sisl::async::encode_managed_user_data(&ev));
+        (void)co_await ev;
+        co_return gate->ok.load(std::memory_order_acquire) ? hold_outcome::relogged_in : hold_outcome::failed;
+    }
+
+    // After a failed verb: is a re-login holding IO now? Starts one on STALE_TERM, if allowed.
+    bool relogin_pending(std::error_condition const& err) {
+        std::lock_guard lk{_relogin_mtx};
+        if (_holding.load(std::memory_order_seq_cst)) return true;
+        if (err != craft::make_error_condition(craft::craft_error::STALE_TERM)) return false;
+        if (!_policy) return false;
+        if (std::chrono::steady_clock::now() < _retry_after) return false;
+        auto gate = std::make_shared< relogin_gate >();
+        if (gate->fd < 0) {
+            DLOGE("craft_disk [vol={}] session ended; cannot re-login: eventfd: {}", _id_str, errno)
+            return false;
+        }
+        // _holding is lowered only under this mutex, after the thread's last use of it, so a finished thread joins
+        // at once.
+        if (_relogin_thread.joinable()) _relogin_thread.join();
+        _gate = std::move(gate);
+        _holding.store(true, std::memory_order_seq_cst);
+        DLOGW("craft_disk [vol={}] session ended (term {}): holding IO to log in again", _id_str, craft::term(_client))
+        _relogin_thread = std::thread([this] { relogin(); });
+        return true;
+    }
+
+    void relogin() {
+        bool ok = false;
+        auto const deadline = std::chrono::steady_clock::now() + k_quiet_timeout;
+        bool quiet = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (_inflight.load(std::memory_order_seq_cst) == 0 && craft::detached_legs(_client) == 0) {
+                quiet = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        craft_disk::relogin_policy policy;
+        {
+            std::lock_guard lk{_relogin_mtx};
+            policy = _policy;
+        }
+        if (!quiet) {
+            DLOGE("craft_disk [vol={}] not quiet after {}s (verbs {}, detached legs {}); not logging in again", _id_str,
+                  k_quiet_timeout.count(), _inflight.load(), craft::detached_legs(_client))
+        } else {
+            bool approved = false;
+            try {
+                approved = policy && policy();
+            } catch (std::exception const& e) {
+                DLOGE("craft_disk [vol={}] re-login policy threw: {}", _id_str, e.what())
+            }
+            if (!approved) {
+                DLOGW("craft_disk [vol={}] re-login declined: failing the held IO", _id_str)
+            } else {
+                std::lock_guard admin{_admin_mtx};
+                auto const old_term = craft::term(_client);
+                auto const st = sisl::async::sync_get(craft::login(_client, _token));
+                ok = st.has_value();
+                if (ok) {
+                    _relogins.fetch_add(1, std::memory_order_relaxed);
+                    DLOGI("craft_disk [vol={}] logged in again: term {} -> {}", _id_str, old_term, craft::term(_client))
+                } else {
+                    DLOGE("craft_disk [vol={}] re-login failed: {}", _id_str, st.error().message())
+                }
+            }
+        }
+        std::shared_ptr< relogin_gate > gate;
+        {
+            std::lock_guard lk{_relogin_mtx};
+            gate = std::move(_gate);
+            gate->ok.store(ok, std::memory_order_release); // the login's effects happen-before a holder that sees it
+            if (!ok) _retry_after = std::chrono::steady_clock::now() + k_relogin_backoff;
+            _holding.store(false, std::memory_order_seq_cst);
+        }
+        uint64_t const one = 1;
+        if (::write(gate->fd, &one, sizeof(one)) != static_cast< ssize_t >(sizeof(one)))
+            DLOGE("craft_disk [vol={}] cannot wake the held IO: eventfd write: {}", _id_str, errno)
+    }
+
     // TEARDOWN ORDER (members destroyed in reverse of declaration): _client first (releases its replica refs),
     // then _transport (the cluster handle drains the transport's worker pools while it still owns every replica).
     std::shared_ptr< void > _transport; // opaque cluster keep-alive; must outlive _client
     craft::client_handle _client;
+    uint64_t const _token;       // the session-ownership token a re-login presents again
     backend_maker _make_backend; // null: the transport cannot add a member
     std::string _id_str;
+
+    std::atomic< bool > _holding{false};   // a re-login holds IO (see relogin_pending)
+    std::atomic< uint32_t > _inflight{0};  // verbs running (async_iov)
+    std::atomic< uint64_t > _relogins{0};  // successful re-logins
+    std::mutex _relogin_mtx;               // _gate, _policy, _retry_after, _relogin_thread; lowering _holding
+    std::shared_ptr< relogin_gate > _gate; // the running re-login's; null when none
+    craft_disk::relogin_policy _policy;    // null: never log in again (STALE_TERM fails the IO)
+    std::chrono::steady_clock::time_point _retry_after{};
+    std::thread _relogin_thread;
+    std::mutex _admin_mtx; // a re-login's login vs replace_member (craft: not concurrent)
     // Declared last, so destroyed first: its gather callback reads _client.
     std::unique_ptr< UblkCraftMetrics > _metrics;
 };
@@ -286,7 +491,13 @@ disk_handle make_craft_disk_local(craft::volume_id_t vol_id, uint32_t n, uint32_
                                   uint32_t max_tx, uint64_t client_token, std::string const& parent_id) {
     // `max_tx` configures the in-process volume here; the disk reads it back via craft::max_tx(client) after
     // login, so the device geometry is single-sourced from the client, never re-picked.
-    auto cluster = craft::make_local_cluster(vol_id, n, page_size, capacity, max_tx);
+    return make_craft_disk_local(craft::make_local_cluster(vol_id, n, page_size, capacity, max_tx), vol_id,
+                                 client_token, parent_id);
+}
+
+disk_handle make_craft_disk_local(std::shared_ptr< craft::local_cluster > cluster, craft::volume_id_t vol_id,
+                                  uint64_t client_token, std::string const& parent_id) {
+    if (!cluster) throw std::runtime_error("make_craft_disk_local: null cluster");
     auto client = login_or_throw(craft::make_client(craft::backends(cluster), /*leader=*/0, aggregate_inflight()),
                                  client_token, "make_craft_disk_local");
     // The in-process cluster has a fixed set of replicas: a "new" member can only be one of them (re-pointing a
@@ -301,7 +512,7 @@ disk_handle make_craft_disk_local(craft::volume_id_t vol_id, uint32_t n, uint32_
         return nullptr;
     };
     return std::make_shared< CraftDisk >(std::static_pointer_cast< void >(cluster), std::move(client), vol_id,
-                                         std::move(make_backend), parent_id);
+                                         client_token, std::move(make_backend), parent_id);
 }
 
 disk_handle make_craft_disk_tcp(std::vector< craft::replica_endpoint > members, craft::volume_id_t vol_id,
@@ -317,7 +528,7 @@ disk_handle make_craft_disk_tcp(std::vector< craft::replica_endpoint > members, 
         return c ? craft::replace_tcp_member(c, old_id, m) : nullptr;
     };
     return std::make_shared< CraftDisk >(std::static_pointer_cast< void >(cluster), std::move(client), vol_id,
-                                         std::move(make_backend), parent_id);
+                                         client_token, std::move(make_backend), parent_id);
 }
 
 namespace craft_disk {
@@ -327,6 +538,18 @@ std::error_condition replace_member(ublk_disk& disk, craft::peer_id_t const& old
     auto* const cd = dynamic_cast< CraftDisk* >(&disk);
     if (!cd) return std::make_error_condition(std::errc::invalid_argument);
     return cd->replace_member(old_id, member);
+}
+
+std::error_condition set_relogin_policy(ublk_disk& disk, relogin_policy policy) {
+    auto* const cd = dynamic_cast< CraftDisk* >(&disk);
+    if (!cd) return std::make_error_condition(std::errc::invalid_argument);
+    cd->set_relogin_policy(std::move(policy));
+    return {};
+}
+
+uint64_t relogins(ublk_disk const& disk) {
+    auto const* const cd = dynamic_cast< CraftDisk const* >(&disk);
+    return cd ? cd->relogins() : 0;
 }
 
 std::vector< member_state > member_states(ublk_disk const& disk) {
