@@ -330,6 +330,28 @@ TEST(CraftDisk, SyncStaysInsideTheVolume) {
     EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_READ, &one, 1, end)), invalid) << "starts at the end";
 }
 
+// Nor does anything bound a sync caller's length (RAID0 forwards whatever it is given), and a replica drops the
+// connection over an oversized request, so the disk refuses more than max_tx() up front. The largest whole number
+// of blocks within max_tx() goes through; one block more is refused, before anything is sent.
+TEST(CraftDisk, SyncRefusesMoreThanMaxTx) {
+    auto disk = local_disk();
+    uint64_t const fits = disk->max_tx() / k_blk * k_blk;
+    ASSERT_GT(fits, 0U);
+    std::vector< uint8_t > buf(fits + k_blk, 0x3C);
+    iovec max{.iov_base = buf.data(), .iov_len = fits};
+    iovec over{.iov_base = buf.data(), .iov_len = fits + k_blk};
+    auto const invalid = std::make_error_condition(std::errc::invalid_argument);
+
+    auto const w = disk->sync_iov(UBLK_IO_OP_WRITE, &max, 1, 0);
+    ASSERT_TRUE(w.has_value()) << w.error().message();
+    EXPECT_EQ(w.value(), fits);
+    auto const r = disk->sync_iov(UBLK_IO_OP_READ, &max, 1, 0);
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r.value(), fits);
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_WRITE, &over, 1, 0)), invalid) << "one block over max_tx";
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_READ, &over, 1, 0)), invalid) << "one block over max_tx";
+}
+
 // A multi-partition CRAFT volume: the UBD stripes a RAID0 over one craft disk per partition. Building it reads each
 // leg's superblock (zeros on a fresh volume) and writes a new one -- before sync_iov existed, the base class aborted
 // right there (block_hammer BH-016). I/O striped across the legs round-trips, and an array reopened over the same

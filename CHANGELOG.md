@@ -10,14 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **RAID0 over CRAFT disks no longer aborts**: `CraftDisk` implements `sync_iov` with the client's blocking verbs,
   so a RAID0 can read and write its superblocks on craft legs. Every multi-partition CRAFT volume used to abort on
-  attach in `ublk_disk::sync_iov`. Zero-length, out-of-range and discard/write-zeroes requests are refused.
+  attach in `ublk_disk::sync_iov`. Zero-length, out-of-range, larger-than-max_tx and discard/write-zeroes requests
+  are refused.
 - **RAID0 no longer sends a leg more than its max transfer size**: the array's max IO was `leg max_tx × legs`, which
   is only safe when a leg's max_tx is a whole number of stripes. It is now `floor(max_tx / stripe) × stride +
   max_tx mod stripe`, the largest IO that cannot put more than max_tx on any one leg. A CRAFT leg whose max_tx is
   below the stripe size used to receive IOs up to `legs` times too large. File and RAID1 legs are unchanged, and
   the array's capacity is still rounded as before, so existing arrays keep their size, including a RAID0 nested in
-  another RAID0. RAID0 now rejects, at
-  construction and before any superblock IO, a leg whose max_tx is smaller than its 4 KiB superblock.
+  another RAID0. RAID0 now rejects, at construction and before any superblock IO, a leg whose max_tx is smaller than
+  its 4 KiB superblock.
 
 ## [0.44.0] - Unreleased
 

@@ -282,11 +282,18 @@ public:
             auto sgs = to_sg_list(iovecs, nr_vecs);
             uint64_t const len = sgs.size;
             auto const off = static_cast< uint64_t >(addr);
-            // Nothing to transfer, or past the end of the volume (the kernel bounds async_iov; nothing bounds these
-            // internal callers, and craft_client checks only alignment and len != 0).
+            // Nothing to transfer, past the end of the volume, or more than one request may carry. The kernel bounds
+            // async_iov by both; nothing bounds these internal callers (Raid0Disk::sync_iov forwards any length), and
+            // craft_client checks only alignment and len != 0. An oversized request would reach a replica that drops
+            // the connection over it, so refuse it here.
             if (0 == len || off > capacity() || len > capacity() - off) {
                 DLOGE("craft_disk [vol={}] sync {} addr={} len={}: empty or outside the volume ({}B)", _id_str,
                       is_read ? "RD" : "WR", off, len, capacity())
+                return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+            }
+            if (len > max_tx()) {
+                DLOGE("craft_disk [vol={}] sync {} addr={} len={}: larger than max_tx ({}B)", _id_str,
+                      is_read ? "RD" : "WR", off, len, max_tx())
                 return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
             }
 
@@ -300,7 +307,8 @@ public:
             DLOGE("craft_disk [vol={}] sync {} addr={} len={} failed: {}", _id_str, is_read ? "RD" : "WR", off, len,
                   res.error().message())
             return std::unexpected(std::make_error_condition(std::errc::io_error));
-        } catch (std::exception const& e) { // LCOV_EXCL_START -- sync_get rethrows what the verb threw; we must not
+        } catch (std::exception const& e) { // LCOV_EXCL_START -- sync_get rethrows what the verb threw;
+            // sync_iov is noexcept, so nothing may escape it: log the exception and return io_error.
             DLOGE("craft_disk [vol={}] sync {} addr={} threw: {}", _id_str, is_read ? "RD" : "WR", addr, e.what())
         } catch (...) {
             DLOGE("craft_disk [vol={}] sync {} addr={} threw a non-standard exception", _id_str, is_read ? "RD" : "WR",
