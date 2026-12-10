@@ -418,17 +418,19 @@ private:
             }
             std::this_thread::sleep_for(std::chrono::milliseconds{1});
         }
-        craft_disk::relogin_policy policy;
-        {
-            std::lock_guard lk{_relogin_mtx};
-            policy = _policy;
-        }
         if (!quiet) {
             DLOGE("craft_disk [vol={}] not quiet after {}s (verbs {}, detached legs {}); not logging in again", _id_str,
                   k_quiet_timeout.count(), _inflight.load(), craft::detached_legs(_client))
         } else {
             bool approved = false;
+            // Nothing may escape this thread (std::terminate): copying the policy can throw too (its callable's copy).
+            // The copy is taken under the mutex and called without it, so a slow policy holds nothing up.
             try {
+                craft_disk::relogin_policy policy;
+                {
+                    std::lock_guard lk{_relogin_mtx};
+                    policy = _policy;
+                }
                 approved = policy && policy();
             } catch (std::exception const& e) {
                 DLOGE("craft_disk [vol={}] re-login policy threw: {}", _id_str, e.what())
@@ -441,14 +443,19 @@ private:
             } else {
                 std::lock_guard admin{_admin_mtx};
                 auto const old_term = craft::term(_client);
-                auto const st = sisl::async::sync_get(craft::login(_client, _token));
-                ok = st.has_value();
-                if (ok) {
-                    _relogins.fetch_add(1, std::memory_order_relaxed);
-                    DLOGI("craft_disk [vol={}] logged in again: term {} -> {}", _id_str, old_term, craft::term(_client))
-                } else {
-                    DLOGE("craft_disk [vol={}] re-login failed: {}", _id_str, st.error().message())
-                }
+                try {
+                    auto const st = sisl::async::sync_get(craft::login(_client, _token));
+                    ok = st.has_value();
+                    if (ok) {
+                        _relogins.fetch_add(1, std::memory_order_relaxed);
+                        DLOGI("craft_disk [vol={}] logged in again: term {} -> {}", _id_str, old_term,
+                              craft::term(_client))
+                    } else {
+                        DLOGE("craft_disk [vol={}] re-login failed: {}", _id_str, st.error().message())
+                    }
+                } catch (std::exception const& e) {
+                    DLOGE("craft_disk [vol={}] re-login threw: {}", _id_str, e.what())
+                } catch (...) { DLOGE("craft_disk [vol={}] re-login threw a non-standard exception", _id_str) }
             }
         }
         std::shared_ptr< relogin_gate > gate;
