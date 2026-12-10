@@ -518,3 +518,61 @@ TEST(CraftDisk, ReloginLoginFailsThenTriesAgainAfterTheBackoff) {
 
     (void)mock.poll(1 << 20, std::chrono::milliseconds{100});
 }
+
+// A replica move while a re-login holds IO: the swap does not wait for the re-login (only its login excludes a swap),
+// the held write then completes in the new session, and the swapped member serves again once it has caught up.
+TEST(CraftDisk, ReplaceMemberWhileAReloginHoldsIO) {
+    auto const vol = boost::uuids::random_generator()();
+    auto cluster = craft::make_local_cluster(vol, 3, k_rl_page, k_rl_capacity);
+    auto disk = ublkpp::make_craft_disk_local(cluster, vol);
+    std::atomic< int > asked{0};
+    std::atomic< bool > go{false};
+    // Holds the re-login at the policy, with the IO held, until the test lets it go.
+    ASSERT_FALSE(ublkpp::craft_disk::set_relogin_policy(*disk, [&] {
+        ++asked;
+        while (!go.load())
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        return true;
+    }));
+    ublkpp::MockUblksrv mock(disk, /*q_depth=*/4, /*nr_queues=*/1);
+
+    EXPECT_GT(write_block(mock, 0, 0, 0x81), 0);
+    auto rival = end_session(cluster);
+
+    auto* buf = static_cast< uint8_t* >(mock.io_buf(1));
+    std::memset(buf, 0x82, k_rl_page);
+    ASSERT_TRUE(mock.submit_io(1, UBLK_IO_OP_WRITE, 1 * k_rl_sectors, k_rl_sectors, buf).has_value());
+    std::vector< ublkpp::MockUblksrv::Completion > done;
+    for (int i = 0; i < 5000 && asked.load() == 0; ++i) // keep reaping until the re-login reaches the policy
+        for (auto const& c : mock.poll(1, std::chrono::milliseconds{2}))
+            done.push_back(c);
+    ASSERT_EQ(asked.load(), 1) << "the re-login is holding the write";
+    ASSERT_TRUE(done.empty()) << "the write is held, not completed";
+
+    auto const moved = ublkpp::craft_disk::member_states(*disk)[2].id;
+    auto const t0 = std::chrono::steady_clock::now();
+    EXPECT_FALSE(ublkpp::craft_disk::replace_member(*disk, moved, {.id = moved, .addr = "local"}));
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds{1}) << "the swap does not wait for the hold";
+
+    go.store(true);
+    for (int i = 0; i < 5000 && done.empty(); ++i)
+        for (auto const& c : mock.poll(1, std::chrono::milliseconds{2}))
+            done.push_back(c);
+    ASSERT_EQ(done.size(), 1u);
+    EXPECT_EQ(done.front().tag, 1);
+    EXPECT_GT(done.front().result, 0) << "the held write completed in the new session";
+    EXPECT_EQ(ublkpp::craft_disk::relogins(*disk), 1u);
+    EXPECT_EQ(ublkpp::craft_disk::member_states(*disk)[2].id, moved);
+
+    EXPECT_GT(write_block(mock, 2, 2, 0x83), 0) << "IO keeps going after both";
+    EXPECT_TRUE(block_reads_back(mock, 0, 0, 0x81));
+    EXPECT_TRUE(block_reads_back(mock, 1, 1, 0x82));
+    EXPECT_TRUE(block_reads_back(mock, 3, 2, 0x83));
+    for (int i = 0; i < 200 && !ublkpp::craft_disk::member_states(*disk)[2].caught_up; ++i) {
+        disk->probe_tick(mock.queue(0));
+        (void)mock.poll(1 << 20, std::chrono::milliseconds{10});
+    }
+    EXPECT_TRUE(ublkpp::craft_disk::member_states(*disk)[2].caught_up) << "the swapped member serves again";
+
+    (void)mock.poll(1 << 20, std::chrono::milliseconds{100});
+}
