@@ -313,11 +313,13 @@ public:
     }
 
     // What the metrics report (each observer is safe while IO is in flight; the route's, only under _admin_mtx).
+    // commit_lsn is the tracker's atomic frontier, which a login resets in place; all_committed_lsn and the members'
+    // states read the route, which a login replaces.
     UblkCraftMetrics::snapshot metrics_sample() const {
         UblkCraftMetrics::snapshot s;
         s.commit_lsn = craft::commit_lsn(_client);
-        s.all_committed_lsn = craft::all_committed_lsn(_client);
         std::lock_guard admin{_admin_mtx};
+        s.all_committed_lsn = craft::all_committed_lsn(_client);
         for (auto const& m : member_states_locked()) {
             ++s.members;
             if (!m.caught_up) ++s.members_catching_up;
