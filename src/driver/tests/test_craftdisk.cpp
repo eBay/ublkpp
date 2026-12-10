@@ -1,4 +1,5 @@
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -373,6 +374,147 @@ TEST(CraftDisk, SessionEndedPolicyDeclinesFailsTheIOAndKeepsTheOtherOwner) {
     sg.iovs.push_back(iovec{b.data(), b.size()});
     EXPECT_TRUE(sisl::async::sync_get(craft::write(rival, 3 * k_rl_page, k_rl_page, sg)).has_value())
         << "the other client still owns the volume";
+
+    (void)mock.poll(1 << 20, std::chrono::milliseconds{100});
+}
+
+namespace {
+// One blk-mq queue: its own MockUblksrv (its own io_uring) on its own thread, over the SHARED disk, like a ublk queue
+// thread. It keeps reaping its ring whenever it waits -- a real queue loop does, and a re-login needs the client's
+// leftover legs on every ring to finish.
+struct queue_run {
+    int writes_before{0}; // phase 1 completions > 0
+    int writes_after{0};  // phase 2 completions > 0
+    int reads_ok{0};      // phase 3 blocks that read back
+    int errors{0};
+};
+
+void run_queue(std::shared_ptr< ublkpp::ublk_disk > disk, int qi, int n, std::atomic< int >& phase,
+               std::barrier<>& ready, queue_run& out) {
+    ublkpp::MockUblksrv mock(disk, /*q_depth=*/n, /*nr_queues=*/1);
+    auto const blk = [&](int phase_no, int i) { return static_cast< uint64_t >(phase_no * 1000 + qi * n + i); };
+    auto const pattern = [&](int phase_no, int i) { return static_cast< uint8_t >(0x20 * phase_no + qi * n + i); };
+    auto const issue_writes = [&](int phase_no) {
+        for (int i = 0; i < n; ++i) {
+            auto* buf = static_cast< uint8_t* >(mock.io_buf(i));
+            std::memset(buf, pattern(phase_no, i), k_rl_page);
+            if (!mock.submit_io(i, UBLK_IO_OP_WRITE, blk(phase_no, i) * k_rl_sectors, k_rl_sectors, buf)) ++out.errors;
+        }
+        int ok = 0;
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+        int done = 0;
+        while (done < n && std::chrono::steady_clock::now() < deadline) {
+            for (auto const& c : mock.poll(n - done, std::chrono::milliseconds{50})) {
+                ++done;
+                if (c.result > 0) ++ok;
+            }
+        }
+        return ok;
+    };
+    auto const wait_phase = [&](int want) {
+        while (phase.load() < want)
+            (void)mock.poll(1 << 20, std::chrono::milliseconds{2}); // keep reaping, like a queue loop
+    };
+
+    out.writes_before = issue_writes(1);
+    ready.arrive_and_wait();
+    wait_phase(2); // the session ends meanwhile
+    out.writes_after = issue_writes(2);
+    ready.arrive_and_wait();
+    wait_phase(3);
+    for (int phase_no : {1, 2}) {
+        for (int i = 0; i < n; ++i) {
+            auto* buf = static_cast< uint8_t* >(mock.io_buf(i));
+            std::memset(buf, 0, k_rl_page);
+            if (!mock.submit_io(i, UBLK_IO_OP_READ, blk(phase_no, i) * k_rl_sectors, k_rl_sectors, buf)) {
+                ++out.errors;
+                continue;
+            }
+            auto const c = mock.poll(1, std::chrono::milliseconds{10000});
+            std::vector< uint8_t > const want(k_rl_page, pattern(phase_no, i));
+            if (c.size() == 1 && c.front().result > 0 && std::memcmp(buf, want.data(), k_rl_page) == 0) ++out.reads_ok;
+        }
+    }
+    (void)mock.poll(1 << 20, std::chrono::milliseconds{100}); // drain detached legs before this ring exits
+}
+} // namespace
+
+// blk-mq: the session ends while several queues -- each its own ring and thread -- have writes in flight. ONE
+// re-login serves them all: the policy is asked once, every queue's held writes wake on that queue's own ring and
+// complete, and everything written before and after reads back.
+TEST(CraftDisk, SessionEndedAcrossQueuesOneReloginServesThemAll) {
+    constexpr int k_queues = 4;
+    constexpr int k_depth = 8;
+    auto const vol = boost::uuids::random_generator()();
+    auto cluster = craft::make_local_cluster(vol, 3, k_rl_page, k_rl_capacity);
+    auto disk = ublkpp::make_craft_disk_local(cluster, vol);
+    std::atomic< int > asked{0};
+    ASSERT_FALSE(ublkpp::craft_disk::set_relogin_policy(*disk, [&] {
+        ++asked;
+        std::this_thread::sleep_for(std::chrono::milliseconds{50}); // let every queue's writes pile up on the hold
+        return true;
+    }));
+
+    std::atomic< int > phase{1};
+    std::barrier<> ready{k_queues + 1};
+    std::vector< queue_run > runs(k_queues);
+    std::vector< std::thread > threads;
+    for (int qi = 0; qi < k_queues; ++qi)
+        threads.emplace_back(run_queue, disk, qi, k_depth, std::ref(phase), std::ref(ready), std::ref(runs[qi]));
+
+    ready.arrive_and_wait(); // phase 1 done everywhere
+    auto rival = end_session(cluster);
+    phase.store(2);
+    ready.arrive_and_wait(); // phase 2 done everywhere
+    phase.store(3);
+    for (auto& t : threads)
+        t.join();
+
+    for (int qi = 0; qi < k_queues; ++qi) {
+        EXPECT_EQ(runs[qi].errors, 0) << "queue " << qi;
+        EXPECT_EQ(runs[qi].writes_before, k_depth) << "queue " << qi;
+        EXPECT_EQ(runs[qi].writes_after, k_depth) << "queue " << qi << ": held writes completed in the new session";
+        EXPECT_EQ(runs[qi].reads_ok, 2 * k_depth) << "queue " << qi;
+    }
+    EXPECT_EQ(asked.load(), 1) << "one re-login for every queue";
+    EXPECT_EQ(ublkpp::craft_disk::relogins(*disk), 1u);
+}
+
+// The re-login's own login fails (no member reachable): the held IO fails EIO, and within the backoff a STALE_TERM
+// fails at once without asking the policy again. Once the backoff has passed, the next STALE_TERM tries again and
+// succeeds.
+TEST(CraftDisk, ReloginLoginFailsThenTriesAgainAfterTheBackoff) {
+    auto const vol = boost::uuids::random_generator()();
+    auto cluster = craft::make_local_cluster(vol, 3, k_rl_page, k_rl_capacity);
+    auto disk = ublkpp::make_craft_disk_local(cluster, vol);
+    std::atomic< int > asked{0};
+    // The first time it is asked, every member goes down before the login: the write failed STALE_TERM (it reached
+    // them), and the re-login's own login then finds nobody.
+    ASSERT_FALSE(ublkpp::craft_disk::set_relogin_policy(*disk, [&] {
+        if (++asked == 1)
+            for (std::size_t i = 0; i < 3; ++i)
+                craft::set_replica_up(cluster, i, false);
+        return true;
+    }));
+    ublkpp::MockUblksrv mock(disk, /*q_depth=*/4, /*nr_queues=*/1);
+
+    EXPECT_GT(write_block(mock, 0, 0, 0x71), 0);
+    auto rival = end_session(cluster);
+    EXPECT_EQ(write_block(mock, 1, 1, 0x72), -EIO) << "nothing to log in to";
+    EXPECT_EQ(asked.load(), 1);
+    EXPECT_EQ(ublkpp::craft_disk::relogins(*disk), 0u);
+
+    for (std::size_t i = 0; i < 3; ++i)
+        craft::set_replica_up(cluster, i, true);
+    EXPECT_EQ(write_block(mock, 2, 2, 0x73), -EIO) << "within the backoff: fails at once";
+    EXPECT_EQ(asked.load(), 1);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds{5200});
+    EXPECT_GT(write_block(mock, 3, 3, 0x74), 0) << "after the backoff: logs in again";
+    EXPECT_EQ(asked.load(), 2);
+    EXPECT_EQ(ublkpp::craft_disk::relogins(*disk), 1u);
+    EXPECT_TRUE(block_reads_back(mock, 0, 0, 0x71));
+    EXPECT_TRUE(block_reads_back(mock, 1, 3, 0x74));
 
     (void)mock.poll(1 << 20, std::chrono::milliseconds{100});
 }
