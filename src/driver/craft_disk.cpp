@@ -392,19 +392,33 @@ private:
         if (err != craft::make_error_condition(craft::craft_error::STALE_TERM)) return false;
         if (!_policy) return false;
         if (std::chrono::steady_clock::now() < _retry_after) return false;
-        auto gate = std::make_shared< relogin_gate >();
-        if (gate->fd < 0) {
-            DLOGE("craft_disk [vol={}] session ended; cannot re-login: eventfd: {}", _id_str, errno)
-            return false;
-        }
-        // _holding is lowered only under this mutex, after the thread's last use of it, so a finished thread joins
-        // at once.
-        if (_relogin_thread.joinable()) _relogin_thread.join();
-        _gate = std::move(gate);
-        _holding.store(true, std::memory_order_seq_cst);
-        DLOGW("craft_disk [vol={}] session ended (term {}): holding IO to log in again", _id_str, craft::term(_client))
-        _relogin_thread = std::thread([this] { relogin(); });
-        return true;
+        // This runs in a verb's completion, under the transport's noexcept boundary: nothing may escape. A failure
+        // to start the re-login (no memory, no thread) undoes the hold and backs off, and the IO fails as without a
+        // policy. No IO can be waiting on the gate yet: hold() takes it under this mutex.
+        try {
+            auto gate = std::make_shared< relogin_gate >();
+            if (gate->fd < 0) {
+                DLOGE("craft_disk [vol={}] session ended; cannot re-login: eventfd: {}", _id_str, errno)
+                _retry_after = std::chrono::steady_clock::now() + k_relogin_backoff;
+                return false;
+            }
+            // _holding is lowered only under this mutex, after the thread's last use of it, so a finished thread
+            // joins at once.
+            if (_relogin_thread.joinable()) _relogin_thread.join();
+            _gate = std::move(gate);
+            // Raised before the thread starts: it checks for quiet at once, and a verb must not slip past the hold.
+            _holding.store(true, std::memory_order_seq_cst);
+            DLOGW("craft_disk [vol={}] session ended (term {}): holding IO to log in again", _id_str,
+                  craft::term(_client))
+            _relogin_thread = std::thread([this] { relogin(); });
+            return true;
+        } catch (std::exception const& e) {
+            DLOGE("craft_disk [vol={}] session ended; cannot start a re-login: {}", _id_str, e.what())
+        } catch (...) { DLOGE("craft_disk [vol={}] session ended; cannot start a re-login", _id_str) }
+        _gate.reset();
+        _holding.store(false, std::memory_order_seq_cst);
+        _retry_after = std::chrono::steady_clock::now() + k_relogin_backoff;
+        return false;
     }
 
     void relogin() {

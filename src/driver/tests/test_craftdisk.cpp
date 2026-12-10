@@ -335,6 +335,30 @@ TEST(CraftDisk, SessionEndedLogsInAgainAndIssuesTheHeldIO) {
     (void)mock.poll(1 << 20, std::chrono::milliseconds{100});
 }
 
+// The session ends while the last member is down: the write's legs come back [STALE_TERM, STALE_TERM, REPLICA_DOWN].
+// The client reports STALE_TERM for it (craft_client 0.9.0), so the disk still logs in again -- with the two members
+// that are up, a quorum -- and the write completes.
+TEST(CraftDisk, SessionEndedWithTheLastMemberDownLogsInAgain) {
+    auto const vol = boost::uuids::random_generator()();
+    auto cluster = craft::make_local_cluster(vol, 3, k_rl_page, k_rl_capacity);
+    std::atomic< int > asked{0};
+    auto disk = ublkpp::make_craft_disk_local(cluster, vol);
+    ASSERT_FALSE(ublkpp::craft_disk::set_relogin_policy(*disk, [&] { return ++asked, true; }));
+    ublkpp::MockUblksrv mock(disk, /*q_depth=*/4, /*nr_queues=*/1);
+
+    EXPECT_GT(write_block(mock, 0, 0, 0x91), 0);
+    craft::set_replica_up(cluster, 2, false);
+    auto rival = end_session(cluster);
+
+    EXPECT_GT(write_block(mock, 1, 1, 0x92), 0) << "held, then written by the two members that are up";
+    EXPECT_EQ(asked.load(), 1);
+    EXPECT_EQ(ublkpp::craft_disk::relogins(*disk), 1u);
+    EXPECT_TRUE(block_reads_back(mock, 2, 0, 0x91));
+    EXPECT_TRUE(block_reads_back(mock, 3, 1, 0x92));
+
+    (void)mock.poll(1 << 20, std::chrono::milliseconds{100});
+}
+
 // Without a policy nothing changes: the ended session fails the IO with EIO, as before.
 TEST(CraftDisk, SessionEndedWithoutAPolicyFailsTheIO) {
     auto const vol = boost::uuids::random_generator()();
