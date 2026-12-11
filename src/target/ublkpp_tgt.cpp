@@ -399,7 +399,18 @@ static exec::task< void > __handle_io_async(ublksrv_queue const* q, ublk_io_data
         // frame is alive across co_await, so the iov is valid through the whole IO lifetime.
         iovec iov{.iov_base = reinterpret_cast< void* >(iod->addr), .iov_len = iod->nr_sectors << SECTOR_SHIFT};
         auto const io_start = std::chrono::steady_clock::now();
-        result = co_await device->async_iov(q, data, &iov, 1, iod->start_sector << SECTOR_SHIFT);
+        // A throw out of the backing device ends here as -EIO, so the counter below is still decremented and the tag
+        // completed exactly once. Escaping, it reached run_queue_loop()'s handlers, which complete the tag but leave
+        // the counter up, and remove()'s (and wait_for_drain()'s) wait for in-flight I/O would never end.
+        try {
+            result = co_await device->async_iov(q, data, &iov, 1, iod->start_sector << SECTOR_SHIFT);
+        } catch (std::exception const& e) {
+            TLOGE("I/O [tag:{:#0x}] threw: [{}]", data->tag, e.what())
+            result = -EIO;
+        } catch (...) {
+            TLOGE("I/O [tag:{:#0x}] threw an unknown exception", data->tag)
+            result = -EIO;
+        }
         auto const latency_us = static_cast< uint64_t >(
             std::chrono::duration_cast< std::chrono::microseconds >(std::chrono::steady_clock::now() - io_start)
                 .count());
