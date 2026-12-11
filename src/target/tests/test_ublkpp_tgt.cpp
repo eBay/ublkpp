@@ -87,7 +87,7 @@ TEST(ShutdownDrain, WaitUntilIdleWaitsForTheLastInFlightOpAndReports) {
 // remove() fails new I/O while it waits, so steady traffic can't keep it from ever stopping the device; a shutdown's
 // drop still wins, as before.
 TEST(RemovalGate, ServesUntilRemovalThenFails) {
-    int destroy_count = 0;
+    std::atomic< int > destroy_count{0};
     auto tgt = ublkpp::ublkpp_tgt_test_peer::make(std::make_shared< TrackedDisk >(destroy_count));
     EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::io_gate(tgt), "serve");
     ublkpp::ublkpp_tgt_test_peer::close_removal_gate(tgt);
@@ -96,7 +96,7 @@ TEST(RemovalGate, ServesUntilRemovalThenFails) {
 }
 
 TEST(RemovalGate, ShutdownDropWinsOverRemovalFail) {
-    int destroy_count = 0;
+    std::atomic< int > destroy_count{0};
     auto tgt = ublkpp::ublkpp_tgt_test_peer::make(std::make_shared< TrackedDisk >(destroy_count));
     ublkpp::ublkpp_tgt_test_peer::close_removal_gate(tgt);
     tgt.begin_shutdown();

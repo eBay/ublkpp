@@ -381,6 +381,8 @@ static exec::task< void > __handle_io_async(ublksrv_queue const* q, ublk_io_data
         qs->tgt->metrics.record_queue_depth_change(q, op, false); // undo pre-gate increment (no-op for FLUSH)
         TLOGD("Failing I/O [tag:{:#0x}] while the device is removed", data->tag)
         ublksrv_complete_io(q, data->tag, -EIO);
+        // A begin_shutdown() between gate() and the decrement above saw this op's count and skipped its idle drain.
+        if (qs->tgt->_shutting_down.load(std::memory_order_seq_cst)) qs->tgt->try_drain();
         co_return;
     }
 
