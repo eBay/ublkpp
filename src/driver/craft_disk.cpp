@@ -318,6 +318,10 @@ public:
                 DLOGD("craft sync EINVAL {} addr={} len={}", is_read ? "RD" : "WR", off, len)
                 return std::unexpected(std::make_error_condition(std::errc::invalid_argument)); // misaligned
             }
+            // A session that ended under this request (STALE_TERM) starts a re-login, when the policy allows one,
+            // as async_iov does. Started while this request still counts in _inflight, so the re-login can't finish
+            // before it leaves. This request still fails (no ring to be held on); later ones run in the new session.
+            (void)relogin_pending(res.error());
             DLOGE("craft_disk [vol={}] sync {} addr={} len={} failed: {}", _id_str, is_read ? "RD" : "WR", off, len,
                   res.error().message())
             return std::unexpected(std::make_error_condition(std::errc::io_error));

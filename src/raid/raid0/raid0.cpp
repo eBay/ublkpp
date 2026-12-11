@@ -51,7 +51,7 @@ class Raid0Disk : public ublk_disk {
 
     uint32_t _stripe_size{0};
     uint64_t _stride_width{0}; // L1: widened to uint64_t; large configs (e.g. 128MiB × 64) overflow uint32_t
-    // The max IO this array reported before the per-leg max_tx cap (0.43.1). Its capacity is rounded to it, and a
+    // The max IO this array reported before the per-leg max_tx cap. Its capacity is rounded to it, and a
     // parent RAID0 rounds its own capacity using it in place of our (capped) max_tx, so nested arrays keep their size.
     uint64_t _pre_cap_max_tx{0};
 
@@ -192,6 +192,9 @@ Raid0Disk::Raid0Disk(boost::uuids::uuid const& uuid, uint32_t const stripe_size_
                         (max_tx() + _stripe_size - 1) / _stripe_size, k_max_iovecs_per_stripe));
     // Align size to the pre-cap max_sectors (see capacity_align_sectors), so existing arrays keep their size
     our_params.basic.dev_sectors -= (our_params.basic.dev_sectors % capacity_align_sectors);
+    // A leg max_tx that isn't a whole number of blocks leaves that size ending inside a block, which no valid request
+    // can reach: round down to whole logical blocks (a no-op for every block-aligned layout).
+    our_params.basic.dev_sectors -= (our_params.basic.dev_sectors % (block_size() >> SECTOR_SHIFT));
 
     if (can_discard()) {
         our_params.discard.discard_granularity = std::max(our_params.discard.discard_granularity, block_size());

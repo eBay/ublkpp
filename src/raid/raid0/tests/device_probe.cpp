@@ -171,6 +171,17 @@ TEST(Raid0, MaxTxCapKeepsCapacity) {
     EXPECT_EQ(raid_device->capacity(), 2 * Gi - 128 * Ki);
 }
 
+// A leg max_tx that isn't a whole number of blocks (4608 B = 9 sectors) makes the pre-cap rounding unit 27 sectors
+// for 3 legs, so the rounded size would end inside a 4 KiB block that no valid request can reach. The size is then
+// rounded down to whole blocks: (1 GiB - 64 KiB) * 3 = 6291072 sectors, to 27 sectors -> 6291054 (3 KiB into a
+// block), to 8 sectors -> 6291048.
+TEST(Raid0, MaxTxCapSizeEndsOnABlock) {
+    auto raid_device = raid0_of(3, 64 * Ki, 4608);
+    EXPECT_EQ(raid_device->max_tx(), 4608U);
+    EXPECT_EQ(raid_device->capacity() % raid_device->block_size(), 0U);
+    EXPECT_EQ(raid_device->capacity(), uint64_t{6291048} << ublkpp::SECTOR_SHIFT);
+}
+
 // The same holds for a RAID0 whose legs are RAID0s: the parent rounds its capacity using each child's pre-cap max
 // IO (192 KiB), not the child's capped max IO (160 KiB). Each child: 2 x (1 GiB + 128 KiB) legs with 64 KiB stripes
 // is (1 GiB + 64 KiB) * 2 = 2 GiB + 128 KiB, rounded to 192 KiB = 2 GiB + 64 KiB. The parent of three children:
