@@ -59,7 +59,8 @@ struct async_io {
     // Pre-reserved in init_queue to prepare_result::max_sqes_per_io. push_back never
     // reallocates when size < capacity, so cqe_state* pointers in SQE user_data stay stable.
     std::vector< cqe_state > _pool{};
-    int _tag{-1}; // set in tgt __handle_io_async; read by run_queue_loop on error
+    int _tag{-1};   // set in tgt __handle_io_async; read by run_queue_loop on error
+    uint8_t _op{0}; // the op's UBLK_IO_OP_*, set and read alongside _tag (its in-flight counter)
 
     // Allocates a fresh cqe_state in the _pool and returns a stable pointer to it.
     cqe_state* next_state();

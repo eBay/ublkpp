@@ -101,6 +101,19 @@ static void submit_probe_timeout(ublksrv_queue const* q) {
 // commands. We call ublksrv_complete_io at the end of __handle_io_async, after co_await
 // device->async_iov returns, so the scope is already empty when the loop exits. on_empty()
 // completes synchronously via its fast path.
+
+// An op whose backing device threw after suspending: sisl's disk_task rethrows out of whichever resume() drives it
+// (here, the queue loop's), so its __handle_io_async frame never resumes, never decrements its in-flight counter and
+// never completes its tag. Do both here, once: left up, the counter would keep remove()'s wait for in-flight I/O (and
+// wait_for_drain()) from ever ending. The frame stays suspended; its tag is completed, so no I/O hangs on it.
+static void fail_thrown_io(ublksrv_queue const* q, async_io const& io) {
+    auto* qs = static_cast< ublkpp_queue_state* >(q->private_data);
+    qs->tgt->metrics.record_queue_depth_change(q, io._op, false);
+    qs->tgt->metrics.record_io_error(io._op);
+    ublksrv_complete_io(q, io._tag, -EIO);
+    if (qs->tgt->_shutting_down.load(std::memory_order_seq_cst)) qs->tgt->try_drain();
+}
+
 static exec::task< void > run_queue_loop(ublksrv_queue const* q, ublkpp_queue_state* qs) {
     auto* ring = q->ring_ptr;
     // clang-format off
@@ -156,10 +169,10 @@ static exec::task< void > run_queue_loop(ublksrv_queue const* q, ublkpp_queue_st
                         if (auto h = std::exchange(state->_waiter, {})) h.resume(); // per-state resume (disk_task path)
                     } catch (std::exception const& e) {
                         TLOGE("I/O threw exception: [{}]", e.what())
-                        if (state->_owner) ublksrv_complete_io(q, state->_owner->_tag, -EIO);
+                        if (state->_owner) fail_thrown_io(q, *state->_owner);
                     } catch (...) {
                         TLOGE("I/O threw unknown exception")
-                        if (state->_owner) ublksrv_complete_io(q, state->_owner->_tag, -EIO);
+                        if (state->_owner) fail_thrown_io(q, *state->_owner);
                     }
                 }
             } else {
@@ -351,6 +364,7 @@ static exec::task< void > __handle_io_async(ublksrv_queue const* q, ublk_io_data
     io->_tag = data->tag;
 
     auto const op = ublksrv_get_op(data->iod);
+    io->_op = static_cast< uint8_t >(op);
 
     // Increment before the shutdown gate: a concurrent drain check that sees counters==0 would
     // otherwise assign device = {} while we are still about to use the raw device* pointer.
@@ -399,9 +413,9 @@ static exec::task< void > __handle_io_async(ublksrv_queue const* q, ublk_io_data
         // frame is alive across co_await, so the iov is valid through the whole IO lifetime.
         iovec iov{.iov_base = reinterpret_cast< void* >(iod->addr), .iov_len = iod->nr_sectors << SECTOR_SHIFT};
         auto const io_start = std::chrono::steady_clock::now();
-        // A throw out of the backing device ends here as -EIO, so the counter below is still decremented and the tag
-        // completed exactly once. Escaping, it reached run_queue_loop()'s handlers, which complete the tag but leave
-        // the counter up, and remove()'s (and wait_for_drain()'s) wait for in-flight I/O would never end.
+        // A throw before the backing device's task first suspends ends here as -EIO, so the counter below is still
+        // decremented and the tag completed exactly once. A throw after it suspended can't reach this catch (sisl's
+        // disk_task rethrows out of the resumer): run_queue_loop() handles that one, in fail_thrown_io().
         try {
             result = co_await device->async_iov(q, data, &iov, 1, iod->start_sector << SECTOR_SHIFT);
         } catch (std::exception const& e) {
