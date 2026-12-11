@@ -297,6 +297,20 @@ public:
                 return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
             }
 
+            // Admitted as a verb is (async_iov's Dekker with relogin()): a re-login logs in again only once no verb
+            // counts in _inflight, so it never logs in under this one. A sync caller has no ring to wait on, so it
+            // is not held through a re-login: one already holding IO fails this request at once.
+            _inflight.fetch_add(1, std::memory_order_seq_cst);
+            struct admitted {
+                std::atomic< uint32_t >& inflight;
+                ~admitted() { inflight.fetch_sub(1, std::memory_order_seq_cst); }
+            } const counted{_inflight};
+            if (_holding.load(std::memory_order_seq_cst)) {
+                DLOGE("craft_disk [vol={}] sync {} addr={} len={}: a re-login holds IO", _id_str, is_read ? "RD" : "WR",
+                      off, len)
+                return std::unexpected(std::make_error_condition(std::errc::io_error));
+            }
+
             auto const res = is_read ? sisl::async::sync_get(craft::read(_client, off, len, std::move(sgs)))
                                      : sisl::async::sync_get(craft::write(_client, off, len, std::move(sgs)));
             if (res.has_value()) return res.value();
@@ -410,7 +424,8 @@ private:
     // ── re-login: re-establish a session that ended under the device, without failing its IO ──
     //
     // A verb fails STALE_TERM -> relogin_pending() raises _holding and starts relogin() on its own thread. From then
-    // on async_iov issues nothing: new IO and the IO that failed wait in hold(), each on its own queue's ring.
+    // on async_iov issues nothing: new IO and the IO that failed wait in hold(), each on its own queue's ring
+    // (sync_iov, with no ring to wait on, fails at once).
     // relogin() waits until the client is quiet (no verb running, no detached leg; the queues keep reaping), asks the
     // policy, logs in, then lowers _holding and writes the gate's eventfd. Every held IO wakes on its own queue thread
     // and is issued again in the new session -- a write too: the login that ended the old session kept it or declared
@@ -565,7 +580,7 @@ private:
     std::string _id_str;
 
     std::atomic< bool > _holding{false};   // a re-login holds IO (see relogin_pending)
-    std::atomic< uint32_t > _inflight{0};  // verbs running (async_iov)
+    std::atomic< uint32_t > _inflight{0};  // verbs running (async_iov, sync_iov, probe_tick's keep_alives)
     std::atomic< uint64_t > _relogins{0};  // successful re-logins
     std::mutex _relogin_mtx;               // _gate, _policy, _retry_after, _relogin_thread; lowering _holding
     std::shared_ptr< relogin_gate > _gate; // the running re-login's; null when none

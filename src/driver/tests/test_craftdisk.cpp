@@ -599,6 +599,69 @@ TEST(CraftDisk, SessionEndedPolicyDeclinesFailsTheIOAndKeepsTheOtherOwner) {
     (void)mock.poll(1 << 20, std::chrono::milliseconds{100});
 }
 
+// sync_iov is admitted like async_iov: while a re-login holds IO it issues nothing (with no ring to be held on, it
+// fails at once), and once the disk has logged in again it reads and writes in the new session.
+TEST(CraftDisk, SyncIoWhileAReloginHoldsFailsAtOnce) {
+    auto const vol = boost::uuids::random_generator()();
+    auto cluster = craft::make_local_cluster(vol, 3, k_rl_page, k_rl_capacity);
+    auto disk = ublkpp::make_craft_disk_local(cluster, vol);
+    std::atomic< bool > asked{false};
+    std::atomic< bool > decide{false};
+    ASSERT_FALSE(ublkpp::craft_disk::set_relogin_policy(*disk, [&] {
+        asked = true; // the re-login holds IO until the policy answers
+        while (!decide)
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        return true;
+    }));
+    ublkpp::MockUblksrv mock(disk, /*q_depth=*/4, /*nr_queues=*/1);
+    struct answer_on_exit { // a failed ASSERT must not leave the re-login thread waiting (the disk joins it)
+        std::atomic< bool >& decide;
+        ~answer_on_exit() { decide = true; }
+    } const answer{decide};
+
+    EXPECT_GT(write_block(mock, 0, 0, 0x61), 0);
+    auto rival = end_session(cluster);
+
+    // This write fails STALE_TERM and starts a re-login, which holds it while the policy decides.
+    auto* held_buf = static_cast< uint8_t* >(mock.io_buf(1));
+    std::memset(held_buf, 0x62, k_rl_page);
+    ASSERT_TRUE(mock.submit_io(1, UBLK_IO_OP_WRITE, 1 * k_rl_sectors, k_rl_sectors, held_buf).has_value());
+    std::vector< ublkpp::MockUblksrv::Completion > done;
+    auto reap_until = [&](auto pred) {
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (!pred() && std::chrono::steady_clock::now() < deadline) {
+            auto const c = mock.poll(1, std::chrono::milliseconds{10});
+            done.insert(done.end(), c.begin(), c.end());
+        }
+        return pred();
+    };
+    ASSERT_TRUE(reap_until([&] { return asked.load(); })) << "the write started a re-login";
+
+    std::vector< uint8_t > buf(k_rl_page, 0x63);
+    iovec iov{.iov_base = buf.data(), .iov_len = k_rl_page};
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_WRITE, &iov, 1, 2 * k_rl_page)),
+              std::make_error_condition(std::errc::io_error))
+        << "nothing issued while the re-login holds IO";
+
+    decide = true;
+    ASSERT_TRUE(reap_until([&] { return !done.empty(); })) << "the held write completes";
+    EXPECT_EQ(done.front().tag, 1);
+    EXPECT_GT(done.front().result, 0);
+    EXPECT_EQ(ublkpp::craft_disk::relogins(*disk), 1u);
+
+    std::fill(buf.begin(), buf.end(), 0xFF);
+    auto const r = disk->sync_iov(UBLK_IO_OP_READ, &iov, 1, 2 * k_rl_page);
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(buf, std::vector< uint8_t >(k_rl_page, 0)) << "the refused write never reached the volume";
+    std::fill(buf.begin(), buf.end(), 0x64);
+    auto const w = disk->sync_iov(UBLK_IO_OP_WRITE, &iov, 1, 2 * k_rl_page);
+    ASSERT_TRUE(w.has_value()) << w.error().message();
+    EXPECT_TRUE(block_reads_back(mock, 2, 2, 0x64)) << "a sync write in the new session";
+    EXPECT_TRUE(block_reads_back(mock, 3, 1, 0x62)) << "the held write";
+
+    (void)mock.poll(1 << 20, std::chrono::milliseconds{100});
+}
+
 namespace {
 // One blk-mq queue: its own MockUblksrv (its own io_uring) on its own thread, over the SHARED disk, like a ublk queue
 // thread. It keeps reaping its ring whenever it waits for completions -- a real queue loop does, and a re-login needs
