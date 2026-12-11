@@ -630,6 +630,18 @@ void ublkpp_tgt_impl::destroy() {
     auto const str_id = fmt::format("Device {} [uuid:{}]", device_path.native(), to_string(volume_uuid));
     // First send a signal to stop the ublk device and exit all I/O queues
     if (ublk_dev) {
+        // STOP_DEV waits in the kernel until every request this server holds completes, and only a queue thread can
+        // complete one. An op stuck in the backing device (a CRAFT write whose members are down or not answering)
+        // then left this thread in D state for good: the process couldn't even be killed, its exit waiting on the same
+        // kernel worker. Wait for in-flight I/O here instead, in userspace, where a signal still ends the process (the
+        // kernel then requeues the held requests for a next daemon under UBLK_F_USER_RECOVERY). A request arriving
+        // between this wait and STOP_DEV can still hold it up.
+        metrics.wait_until_idle(std::chrono::milliseconds{10}, std::chrono::seconds{10},
+                                [&str_id](std::chrono::milliseconds waited) {
+                                    TLOGW("{}: waited {} s for in-flight I/O before stopping it; SIGKILL leaves the "
+                                          "device for a next daemon",
+                                          str_id, waited.count() / 1000)
+                                });
         TLOGD("Stopping {}", str_id)
         ublksrv_ctrl_stop_dev(ctrl_dev);
     }

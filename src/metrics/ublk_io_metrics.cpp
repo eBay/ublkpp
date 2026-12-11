@@ -1,5 +1,7 @@
 #include "ublk_io_metrics.hpp"
 
+#include <thread>
+
 #include <ublksrv.h>
 
 // Lock op-code values so a silent ublksrv ABI change surfaces at compile time.
@@ -132,6 +134,21 @@ void UblkIOMetrics::record_io_short(uint8_t op) {
     } else if (op == 1) { // UBLK_IO_OP_WRITE
         _write_shorts.fetch_add(1, std::memory_order_relaxed);
         COUNTER_INCREMENT(*this, write_shorts_total, 1);
+    }
+}
+
+void UblkIOMetrics::wait_until_idle(
+    std::chrono::milliseconds poll, std::chrono::milliseconds report_every,
+    std::function< void(std::chrono::milliseconds waited) > const& still_waiting) const {
+    auto const start = std::chrono::steady_clock::now();
+    auto next_report = start + report_every;
+    while (!all_idle()) {
+        std::this_thread::sleep_for(poll);
+        auto const now = std::chrono::steady_clock::now();
+        if (now >= next_report) {
+            if (still_waiting) still_waiting(std::chrono::duration_cast< std::chrono::milliseconds >(now - start));
+            next_report = now + report_every;
+        }
     }
 }
 

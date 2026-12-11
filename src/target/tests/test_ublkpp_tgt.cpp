@@ -58,6 +58,32 @@ struct TrackedDisk : ublkpp::ublk_disk {
 // Shutdown drain: all_idle() predicate
 // ---------------------------------------------------------------------------
 
+// destroy() waits here, not in STOP_DEV, for in-flight I/O: an op stuck in the backing device must leave the process
+// killable (block_hammer BH-022).
+TEST(ShutdownDrain, WaitUntilIdleReturnsAtOnceWhenIdle) {
+    ublkpp::UblkIOMetrics m{"test-shutdown-wait-1"};
+    int reports = 0;
+    m.wait_until_idle(std::chrono::milliseconds{1}, std::chrono::milliseconds{1},
+                      [&reports](std::chrono::milliseconds) { ++reports; });
+    EXPECT_EQ(reports, 0);
+}
+
+TEST(ShutdownDrain, WaitUntilIdleWaitsForTheLastInFlightOpAndReports) {
+    ublkpp::UblkIOMetrics m{"test-shutdown-wait-2"};
+    m._queued_writes.fetch_add(1, std::memory_order_seq_cst);
+    std::atomic< int > reports{0};
+    std::thread completer([&m, &reports] {
+        while (reports.load() < 2)
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        m._queued_writes.fetch_sub(1, std::memory_order_seq_cst);
+    });
+    m.wait_until_idle(std::chrono::milliseconds{1}, std::chrono::milliseconds{5},
+                      [&reports](std::chrono::milliseconds) { reports.fetch_add(1); });
+    completer.join();
+    EXPECT_TRUE(m.all_idle());
+    EXPECT_GE(reports.load(), 2);
+}
+
 TEST(ShutdownDrain, AllIdleTrueInitially) {
     ublkpp::UblkIOMetrics m{"test-shutdown-idle-1"};
     EXPECT_TRUE(m.all_idle());
