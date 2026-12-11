@@ -84,6 +84,25 @@ TEST(ShutdownDrain, WaitUntilIdleWaitsForTheLastInFlightOpAndReports) {
     EXPECT_GE(reports.load(), 2);
 }
 
+// remove() fails new I/O while it waits, so steady traffic can't keep it from ever stopping the device; a shutdown's
+// drop still wins, as before.
+TEST(RemovalGate, ServesUntilRemovalThenFails) {
+    int destroy_count = 0;
+    auto tgt = ublkpp::ublkpp_tgt_test_peer::make(std::make_shared< TrackedDisk >(destroy_count));
+    EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::io_gate(tgt), "serve");
+    ublkpp::ublkpp_tgt_test_peer::close_removal_gate(tgt);
+    EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::io_gate(tgt), "fail");
+    tgt.begin_shutdown();
+}
+
+TEST(RemovalGate, ShutdownDropWinsOverRemovalFail) {
+    int destroy_count = 0;
+    auto tgt = ublkpp::ublkpp_tgt_test_peer::make(std::make_shared< TrackedDisk >(destroy_count));
+    ublkpp::ublkpp_tgt_test_peer::close_removal_gate(tgt);
+    tgt.begin_shutdown();
+    EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::io_gate(tgt), "drop");
+}
+
 TEST(ShutdownDrain, AllIdleTrueInitially) {
     ublkpp::UblkIOMetrics m{"test-shutdown-idle-1"};
     EXPECT_TRUE(m.all_idle());

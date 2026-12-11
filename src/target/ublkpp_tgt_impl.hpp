@@ -68,6 +68,16 @@ struct ublkpp_tgt_impl {
     std::atomic< bool > _device_reset_done{false};
     std::atomic< bool > _drain_complete{false};
 
+    // Removal gate: set by destroy() before it waits for in-flight I/O ahead of STOP_DEV. Without it, steady traffic
+    // would keep the counters above zero and removal would never start. New ops then fail with -EIO, completed so
+    // STOP_DEV isn't held up by them (the shutdown gate's drop leaves them owned by this server, which would hold it
+    // up); the device is going away, and STOP_DEV fails them the same way.
+    std::atomic< bool > _removing{false};
+
+    // What __handle_io_async does with a new op: the shutdown gate (drop) wins over the removal gate (fail).
+    enum class io_gate { serve, drop, fail };
+    io_gate gate() const;
+
     ublkpp_tgt_impl(boost::uuids::uuid const& vol_id, std::shared_ptr< ublk_disk > d);
     ~ublkpp_tgt_impl();
     void destroy();

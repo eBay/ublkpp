@@ -1,0 +1,265 @@
+name: Conan Build
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        required: false
+        default: 'ubuntu-24.04'
+        type: string
+      branch:
+        required: true
+        type: string
+      build-type:
+        required: true
+        type: string
+      malloc-impl:
+        required: true
+        type: string
+      compiler:
+        required: false
+        type: string
+        default: 'gcc'
+      conan-channel:
+        required: false
+        type: string
+        default: 'dev'
+      tooling:
+        required: false
+        type: string
+        default: 'None'
+      testing:
+        required: false
+        type: string
+        default: 'False'
+  workflow_dispatch:
+    inputs:
+      platform:
+        required: true
+        type: choice
+        options:
+          - ubuntu-24.04
+        default: 'ubuntu-24.04'
+      branch:
+        required: true
+        type: string
+      build-type:
+        required: true
+        type: choice
+        options:
+          - Debug
+          - Release
+          - RelWithDebInfo
+      malloc-impl:
+        description: 'Allocation Library'
+        required: true
+        type: choice
+        options:
+          - libc
+          - tcmalloc
+          - jemalloc
+      compiler:
+        required: false
+        type: choice
+        options:
+          - gcc
+          - clang
+        default: 'gcc'
+      conan-channel:
+        required: false
+        type: string
+        default: 'dev'
+      tooling:
+        required: false
+        type: choice
+        options:
+          - 'AddressSanitize'
+          - 'ThreadSanitize'
+          - 'Coverage'
+          - 'None'
+        default: 'None'
+      testing:
+        description: 'Build and Run'
+        required: true
+        type: choice
+        options:
+          - 'True'
+          - 'False'
+        default: 'True'
+
+jobs:
+  BuildUblkPPDeps:
+    runs-on: ${{ inputs.platform }}
+    steps:
+    - name: Retrieve Code
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ inputs.branch }}
+      if: ${{ inputs.testing == 'True' }}
+
+    - name: Check Code Formatting
+      run: |
+        # GitHub PR merge commit has shallow history, so fetch the base branch
+        git fetch --depth=50 origin ${{ github.base_ref }}
+
+        echo "Comparing HEAD against origin/${{ github.base_ref }}"
+
+        # Get C/C++ files changed in this PR
+        CHANGED_FILES=$(git diff --name-only --diff-filter=d origin/${{ github.base_ref }} | grep -E '\.(c|cpp|cc|cxx|h|hpp|hxx|ipp)$' || true)
+
+        if [[ -z "$CHANGED_FILES" ]]; then
+          echo "No C/C++ files modified in this PR"
+          exit 0
+        fi
+
+        echo "Checking formatting for PR-modified C/C++ files:"
+        echo "$CHANGED_FILES"
+
+        # Format only the changed files
+        echo "$CHANGED_FILES" | xargs clang-format -style=file -i -fallback-style=none
+
+        # Check if formatting changed anything
+        if ! git diff --exit-code -- $CHANGED_FILES; then
+          echo "::error::Code formatting check failed. PR-modified files have formatting issues."
+          echo "::error::Run './apply-clang-format.sh' locally and commit the changes."
+          exit 1
+        fi
+
+        echo "✓ All PR-modified files are properly formatted"
+      if: ${{ github.event_name == 'pull_request' && inputs.testing == 'True' }}
+
+    - name: Retrieve Recipe
+      uses: actions/checkout@v4
+      with:
+        repository: ebay/ublkpp
+        ref: ${{ inputs.branch }}
+      if: ${{ inputs.testing == 'False' }}
+
+    - name: Setup Conan
+      uses: ebay/sisl/.github/actions/setup_conan2@dev/v14.x
+      with:
+        platform: ${{ inputs.platform }}
+        compiler: ${{ inputs.compiler }}
+      if: ${{ inputs.testing == 'True' || steps.restore-cache.outputs.cache-hit != 'true' }}
+
+    - name: Load UblkPP Cache
+      id: restore-cache
+      uses: ebay/sisl/.github/actions/load_conan2@dev/v14.x
+      with:
+        testing: ${{ inputs.testing }}
+        key_prefix: UblkPPDeps-${{ inputs.platform }}-${{ inputs.build-type }}-${{ inputs.malloc-impl }}
+
+    - name: Load Sisl Cache
+      uses: eBay/sisl/.github/actions/load_conan2@dev/v14.x
+      with:
+        testing: 'False'
+        path: import/sisl
+        key_prefix: SislDeps14-${{ inputs.platform }}-${{ inputs.build-type }}-${{ inputs.malloc-impl }}-${{ inputs.compiler }}
+        fail_on_cache_miss: false
+      if: ${{ inputs.testing == 'True' || steps.restore-cache.outputs.cache-hit != 'true' }}
+
+    - name: Load Craft Client Cache
+      uses: eBay/sisl/.github/actions/load_conan2@dev/v14.x
+      with:
+        testing: 'False'
+        path: import/craft_client
+        key_prefix: CraftClientDeps-${{ inputs.platform }}-${{ inputs.build-type }}-${{ inputs.malloc-impl }}
+        fail_on_cache_miss: false
+      if: ${{ inputs.testing == 'True' || steps.restore-cache.outputs.cache-hit != 'true' }}
+
+    - name: Load NuRaftMsg Cache
+      uses: eBay/sisl/.github/actions/load_conan2@dev/v14.x
+      with:
+        testing: 'False'
+        path: import/nuraft_mesg
+        key_prefix: NuMesgDeps-${{ inputs.platform }}-${{ inputs.build-type }}-${{ inputs.malloc-impl }}
+        fail_on_cache_miss: false
+      if: ${{ inputs.testing == 'True' || steps.restore-cache.outputs.cache-hit != 'true' }}
+
+    - name: Retrieve Dependencies
+      uses: actions/checkout@v4
+      with:
+        repository: eBay/sisl
+        path: import/sisl
+        ref: dev/v14.x
+      if: ${{ inputs.testing == 'True' || steps.restore-cache.outputs.cache-hit != 'true' }}
+
+    - name: Retrieve Dependencies (craft_client)
+      uses: actions/checkout@v4
+      with:
+        repository: eBay/craft_client
+        path: import/craft_client
+        ref: dev/v0.x
+      if: ${{ inputs.testing == 'True' || steps.restore-cache.outputs.cache-hit != 'true' }}
+
+    - name: Retrieve Dependencies (nuraft_mesg)
+      uses: actions/checkout@v4
+      with:
+        repository: eBay/nuraft_mesg
+        path: import/nuraft_mesg
+        ref: dev/v5.x
+      if: ${{ inputs.testing == 'True' || steps.restore-cache.outputs.cache-hit != 'true' }}
+
+    - name: Prepare Recipes
+      run: |
+        pushd import/sisl
+        ./prepare_v2.sh
+        conan export --user oss --channel ${{ inputs.conan-channel }} .
+        popd
+        conan export --user oss --channel ${{ inputs.conan-channel }} import/craft_client
+        pushd import/nuraft_mesg
+        ./prepare_v2.sh
+        conan export --user oss --channel ${{ inputs.conan-channel }} .
+        popd
+        ./prepare_v2.sh
+      if: ${{ inputs.testing == 'True' || steps.restore-cache.outputs.cache-hit != 'true' }}
+
+    - name: Build Cache
+      run: |
+        conan install \
+            -o sisl/*:malloc_impl=${{ inputs.malloc-impl }} \
+            -s:h build_type=${{ inputs.build-type }} \
+            -c tools.build:skip_test=True \
+            --format=json \
+            --build missing \
+            . > ~/build.json
+        conan list --graph ~/build.json --graph-binaries=build,cache --format=json > ~/pkglist.json
+      if: ${{ steps.restore-cache.outputs.cache-hit != 'true' }}
+
+    - name: Save Conan Cache
+      uses: ebay/sisl/.github/actions/store_conan2@dev/v14.x
+      with:
+        key_prefix: UblkPPDeps-${{ inputs.platform }}-${{ inputs.build-type }}-${{ inputs.malloc-impl }}-${{ inputs.compiler }}
+      if: ${{ github.event_name != 'pull_request' && steps.restore-cache.outputs.cache-hit != 'true' && inputs.tooling != 'Coverage'}}
+
+    - name: Create and Test Package
+      run: |
+        if [[ "${{ inputs.tooling }}" == "AddressSanitize" ]]; then sanitize="address"
+        elif [[ "${{ inputs.tooling }}" == "ThreadSanitize" ]]; then sanitize="thread"
+        else sanitize="False"; fi
+        conan build \
+            -o sisl/*:malloc_impl=${{ inputs.malloc-impl }} \
+            -o ublkpp/*:sanitize=${sanitize} \
+            -s:h build_type=${{ inputs.build-type }} \
+            ${{ inputs.conan-channel != '' && format('--user oss --channel {0}', inputs.conan-channel) || '' }} \
+            .
+      if: ${{ inputs.testing == 'True' && inputs.tooling != 'Coverage' }}
+
+    - name: Code Coverage Run
+      run: |
+        python -m pip install gcovr
+        conan build \
+            -o sisl/*:malloc_impl=${{ inputs.malloc-impl }} \
+            -o ublkpp/*:coverage=True \
+            -s:h build_type=${{ inputs.build-type }} \
+            ${{ inputs.conan-channel != '' && format('--user oss --channel {0}', inputs.conan-channel) || '' }} \
+            .
+        gcovr --cobertura ./coverage.xml
+      if: ${{ inputs.testing == 'True' && inputs.tooling == 'Coverage' }}
+
+    - name: Upload coverage reports to Codecov
+      uses: codecov/codecov-action@v5
+      with:
+        files: ./coverage.xml
+        disable_search: true
+      if: ${{ inputs.tooling == 'Coverage' }}

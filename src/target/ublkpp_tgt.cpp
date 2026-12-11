@@ -323,6 +323,12 @@ static std::expected< std::filesystem::path, std::error_condition > start(std::s
     return res;
 }
 
+ublkpp_tgt_impl::io_gate ublkpp_tgt_impl::gate() const {
+    if (_shutting_down.load(std::memory_order_seq_cst)) return io_gate::drop;
+    if (_removing.load(std::memory_order_seq_cst)) return io_gate::fail;
+    return io_gate::serve;
+}
+
 // See all_idle() for the memory-ordering argument.
 void ublkpp_tgt_impl::try_drain() {
     if (!_shutting_down.load(std::memory_order_acquire)) return;
@@ -359,10 +365,22 @@ static exec::task< void > __handle_io_async(ublksrv_queue const* q, ublk_io_data
     // requeues it to the next daemon under UBLK_F_USER_RECOVERY(_REISSUE) on exit. Completing with
     // -EAGAIN instead maps to BLK_STS_AGAIN, which the block layer logs as "nonblocking retry error"
     // and fails.
-    if (qs->tgt->_shutting_down.load(std::memory_order_seq_cst)) {
+    //
+    // Removal gate (destroy()): FAIL every new op with -EIO, completed, so it neither keeps destroy()'s wait for
+    // in-flight I/O from ending nor holds up STOP_DEV. The same seq_cst argument as above: either destroy()'s wait sees
+    // this op's increment, or this check sees _removing=true.
+    switch (qs->tgt->gate()) {
+    case ublkpp_tgt_impl::io_gate::serve:
+        break;
+    case ublkpp_tgt_impl::io_gate::drop:
         qs->tgt->metrics.record_queue_depth_change(q, op, false); // undo pre-gate increment (no-op for FLUSH)
         TLOGD("Dropping I/O [tag:{:#0x}] during shutdown", data->tag)
         qs->tgt->try_drain(); // dropped op may be the last in-flight
+        co_return;
+    case ublkpp_tgt_impl::io_gate::fail:
+        qs->tgt->metrics.record_queue_depth_change(q, op, false); // undo pre-gate increment (no-op for FLUSH)
+        TLOGD("Failing I/O [tag:{:#0x}] while the device is removed", data->tag)
+        ublksrv_complete_io(q, data->tag, -EIO);
         co_return;
     }
 
@@ -625,6 +643,20 @@ ublkpp_tgt ublkpp_tgt_test_peer::make(disk_handle dev) {
 }
 void ublkpp_tgt_test_peer::try_drain(ublkpp_tgt& tgt) { tgt._p->try_drain(); }
 UblkIOMetrics& ublkpp_tgt_test_peer::metrics(ublkpp_tgt& tgt) { return tgt._p->metrics; }
+void ublkpp_tgt_test_peer::close_removal_gate(ublkpp_tgt& tgt) {
+    tgt._p->_removing.store(true, std::memory_order_seq_cst);
+}
+std::string_view ublkpp_tgt_test_peer::io_gate(ublkpp_tgt& tgt) {
+    switch (tgt._p->gate()) {
+    case ublkpp_tgt_impl::io_gate::serve:
+        return "serve";
+    case ublkpp_tgt_impl::io_gate::drop:
+        return "drop";
+    case ublkpp_tgt_impl::io_gate::fail:
+        return "fail";
+    }
+    return "?";
+}
 
 void ublkpp_tgt_impl::destroy() {
     auto const str_id = fmt::format("Device {} [uuid:{}]", device_path.native(), to_string(volume_uuid));
@@ -634,8 +666,9 @@ void ublkpp_tgt_impl::destroy() {
         // complete one. An op stuck in the backing device (a CRAFT write whose members are down or not answering)
         // then left this thread in D state for good: the process couldn't even be killed, its exit waiting on the same
         // kernel worker. Wait for in-flight I/O here instead, in userspace, where a signal still ends the process (the
-        // kernel then requeues the held requests for a next daemon under UBLK_F_USER_RECOVERY). A request arriving
-        // between this wait and STOP_DEV can still hold it up.
+        // kernel then requeues the held requests for a next daemon under UBLK_F_USER_RECOVERY). New requests fail from
+        // here on (the removal gate in __handle_io_async), so steady traffic can't keep the wait from ending.
+        _removing.store(true, std::memory_order_seq_cst);
         metrics.wait_until_idle(std::chrono::milliseconds{10}, std::chrono::seconds{10},
                                 [&str_id](std::chrono::milliseconds waited) {
                                     TLOGW("{}: waited {} s for in-flight I/O before stopping it; SIGKILL leaves the "

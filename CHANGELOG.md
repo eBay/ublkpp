@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   complete one. With an op stuck (a CRAFT write whose members are down or not answering), the thread stayed in D
   state, and the process couldn't be killed: its exit waited on the same kernel worker. `remove()` now waits for
   in-flight I/O first (`UblkIOMetrics::wait_until_idle()`, a warning every 10 s), in userspace, where a signal still ends
-  the process and the kernel requeues the held requests for a next daemon. Found by block_hammer (BH-022).
+  the process and the kernel requeues the held requests for a next daemon. New I/O fails with `-EIO` from then on (a
+  removal gate), so steady traffic can't keep the wait from ending. Found by block_hammer (BH-022).
 
 ### Added
 

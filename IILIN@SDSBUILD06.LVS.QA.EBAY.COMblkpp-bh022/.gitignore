@@ -1,0 +1,24 @@
+*.pyc
+.idea/**
+.cache
+.clangd
+.claude/scheduled_tasks*
+
+# Settings generated files and build files
+compile_commands.json
+build/*
+test_package/build*
+
+# vscode
+.vscode/**
+
+# Visual Studio
+CMakeUserPresets.json
+CMakeSettings.json
+.vs/**
+
+#
+logs/*
+*-verify.state
+
+scripts
