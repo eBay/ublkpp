@@ -67,6 +67,18 @@ namespace {
 // ublk speaks in 512-byte sectors regardless of the device's logical block size.
 constexpr uint32_t k_sector_shift = SECTOR_SHIFT;
 
+// The verbs read and write the caller's buffers in place, so only the iovec DESCRIPTORS are copied.
+sisl::sg_list to_sg_list(iovec const* iovecs, uint32_t nr_vecs) {
+    sisl::sg_list sgs;
+    sgs.size = 0;
+    sgs.iovs.reserve(nr_vecs); // inline up to 4; more allocates once instead of growing
+    for (uint32_t i = 0; i < nr_vecs; ++i) {
+        sgs.iovs.push_back(iovecs[i]);
+        sgs.size += iovecs[i].iov_len;
+    }
+    return sgs;
+}
+
 class CraftDisk : public ublk_disk {
 public:
     // `client` is already logged in (so capacity/lba_size are known). `transport` is the opaque cluster handle
@@ -169,12 +181,7 @@ public:
 
         // Copy the iovec DESCRIPTORS into an sg_list before the first co_await. iov_base points into the kernel-
         // mapped ublk IO buffer and stays valid until ublksrv_complete_io, so the client reads/writes it in place.
-        sisl::sg_list sgs;
-        sgs.size = 0;
-        for (uint32_t i = 0; i < nr_vecs; ++i) {
-            sgs.iovs.push_back(iovecs[i]);
-            sgs.size += iovecs[i].iov_len;
-        }
+        auto sgs = to_sg_list(iovecs, nr_vecs);
         uint64_t const len = sgs.size;
 
         // Read everything we need off the queue BEFORE the first co_await: `data` belongs to the queue and must
@@ -255,6 +262,78 @@ public:
                   res.error().message())
             co_return -EIO; // term fenced / no quorum / replica down / timed out -- the error message says which
         }
+    }
+
+    // Blocking IO for the synchronous callers: RAID superblocks (and RAID1's bitmap), read and written while an
+    // array is assembled, before any ublk queue exists -- e.g. a RAID0 striped over one craft disk per partition.
+    // It uses the client's RINGLESS verbs (the blocking tier: they complete on a craft transport thread, never the
+    // caller's) and waits with sync_get, as login does. Do not call it on a ublk queue thread: that queue would
+    // stall for the whole round trip.
+    io_result sync_iov(uint8_t op, iovec* iovecs, uint32_t nr_vecs, off_t addr) noexcept override {
+        if (op == UBLK_IO_OP_FLUSH) return 0; // durable once acked, as in async_iov
+        // TODO: CRAFT zero write, as in async_iov.
+        if (op == UBLK_IO_OP_DISCARD || op == UBLK_IO_OP_WRITE_ZEROES)
+            return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
+        if ((op != UBLK_IO_OP_READ && op != UBLK_IO_OP_WRITE) || addr < 0)
+            return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+
+        bool const is_read = (op == UBLK_IO_OP_READ);
+        try {
+            auto sgs = to_sg_list(iovecs, nr_vecs);
+            uint64_t const len = sgs.size;
+            auto const off = static_cast< uint64_t >(addr);
+            // Nothing to transfer, past the end of the volume, or more than one request may carry. The kernel bounds
+            // async_iov by both; nothing bounds these internal callers (Raid0Disk::sync_iov forwards any length), and
+            // craft_client checks only alignment and len != 0. An oversized request would reach a replica that drops
+            // the connection over it, so refuse it here.
+            if (0 == len || off > capacity() || len > capacity() - off) {
+                DLOGE("craft_disk [vol={}] sync {} addr={} len={}: empty or outside the volume ({}B)", _id_str,
+                      is_read ? "RD" : "WR", off, len, capacity())
+                return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+            }
+            if (len > max_tx()) {
+                DLOGE("craft_disk [vol={}] sync {} addr={} len={}: larger than max_tx ({}B)", _id_str,
+                      is_read ? "RD" : "WR", off, len, max_tx())
+                return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+            }
+
+            // Admitted as a verb is (async_iov's Dekker with relogin()): a re-login logs in again only once no verb
+            // counts in _inflight, so it never logs in under this one. A sync caller has no ring to wait on, so it
+            // is not held through a re-login: one already holding IO fails this request at once.
+            _inflight.fetch_add(1, std::memory_order_seq_cst);
+            struct admitted {
+                std::atomic< uint32_t >& inflight;
+                ~admitted() { inflight.fetch_sub(1, std::memory_order_seq_cst); }
+            } const counted{_inflight};
+            if (_holding.load(std::memory_order_seq_cst)) {
+                DLOGE("craft_disk [vol={}] sync {} addr={} len={}: a re-login holds IO", _id_str, is_read ? "RD" : "WR",
+                      off, len)
+                return std::unexpected(std::make_error_condition(std::errc::io_error));
+            }
+
+            auto const res = is_read ? sisl::async::sync_get(craft::read(_client, off, len, std::move(sgs)))
+                                     : sisl::async::sync_get(craft::write(_client, off, len, std::move(sgs)));
+            if (res.has_value()) return res.value();
+            if (res.error() == std::make_error_condition(std::errc::invalid_argument)) {
+                DLOGD("craft sync EINVAL {} addr={} len={}", is_read ? "RD" : "WR", off, len)
+                return std::unexpected(std::make_error_condition(std::errc::invalid_argument)); // misaligned
+            }
+            // A session that ended under this request (STALE_TERM) starts a re-login, when the policy allows one,
+            // as async_iov does. Started while this request still counts in _inflight, so the re-login can't finish
+            // before it leaves. This request still fails (no ring to be held on); later ones run in the new session.
+            (void)relogin_pending(res.error());
+            DLOGE("craft_disk [vol={}] sync {} addr={} len={} failed: {}", _id_str, is_read ? "RD" : "WR", off, len,
+                  res.error().message())
+            return std::unexpected(std::make_error_condition(std::errc::io_error));
+        } catch (std::exception const& e) { // LCOV_EXCL_START -- sync_get rethrows what the verb threw;
+            // sync_iov is noexcept, so nothing may escape it: log the exception and return io_error.
+            DLOGE("craft_disk [vol={}] sync {} addr={} threw: {}", _id_str, is_read ? "RD" : "WR", addr, e.what())
+        } catch (...) {
+            DLOGE("craft_disk [vol={}] sync {} addr={} threw a non-standard exception", _id_str, is_read ? "RD" : "WR",
+                  addr)
+        }
+        return std::unexpected(std::make_error_condition(std::errc::io_error));
+        // LCOV_EXCL_STOP
     }
 
     void probe_tick(ublksrv_queue const* q) noexcept override {
@@ -349,7 +428,8 @@ private:
     // ── re-login: re-establish a session that ended under the device, without failing its IO ──
     //
     // A verb fails STALE_TERM -> relogin_pending() raises _holding and starts relogin() on its own thread. From then
-    // on async_iov issues nothing: new IO and the IO that failed wait in hold(), each on its own queue's ring.
+    // on async_iov issues nothing: new IO and the IO that failed wait in hold(), each on its own queue's ring
+    // (sync_iov, with no ring to wait on, fails at once).
     // relogin() waits until the client is quiet (no verb running, no detached leg; the queues keep reaping), asks the
     // policy, logs in, then lowers _holding and writes the gate's eventfd. Every held IO wakes on its own queue thread
     // and is issued again in the new session -- a write too: the login that ended the old session kept it or declared
@@ -504,7 +584,7 @@ private:
     std::string _id_str;
 
     std::atomic< bool > _holding{false};   // a re-login holds IO (see relogin_pending)
-    std::atomic< uint32_t > _inflight{0};  // verbs running (async_iov)
+    std::atomic< uint32_t > _inflight{0};  // verbs running (async_iov, sync_iov, probe_tick's keep_alives)
     std::atomic< uint64_t > _relogins{0};  // successful re-logins
     std::mutex _relogin_mtx;               // _gate, _policy, _retry_after, _relogin_thread; lowering _holding
     std::shared_ptr< relogin_gate > _gate; // the running re-login's; null when none

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <barrier>
 #include <chrono>
@@ -6,6 +7,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -22,10 +24,12 @@
 
 #include "ublkpp/craft_disk.hpp"
 #include "ublkpp/lib/ublk_disk.hpp"
+#include "ublkpp/raid.hpp"
 #include "metrics/ublk_craft_metrics.hpp"
+#include "raid/raid0/raid0_impl.hpp"           // raid0::SuperBlock, to check what RAID0 wrote on a craft leg
 #include "tests/mock_ublksrv/mock_ublksrv.hpp" // drive async_iov over a real io_uring, no kernel/ublk module
 
-SISL_LOGGING_INIT(ublk_drivers)
+SISL_LOGGING_INIT(ublk_drivers, ublk_raid)
 
 SISL_OPTIONS_ENABLE(logging)
 
@@ -232,6 +236,199 @@ TEST(CraftDisk, ReplaceMemberErrors) {
         << "member 1 would be in the set twice";
 }
 
+// ── sync_iov: the blocking path RAID uses to read and write its superblocks while it assembles an array ──
+
+namespace {
+constexpr uint32_t k_blk = 4096;
+
+ublkpp::disk_handle local_disk() {
+    return ublkpp::make_craft_disk_local(boost::uuids::random_generator()(), /*n=*/3, k_blk, uint64_t{64} << 20);
+}
+
+// The error a call returned; a call that unexpectedly succeeded gives "no error", which fails the comparison
+// instead of reading .error() off a value.
+std::error_condition error_of(auto const& res) { return res.has_value() ? std::error_condition{} : res.error(); }
+} // namespace
+
+TEST(CraftDisk, SyncWriteReadRoundTrip) {
+    auto disk = local_disk();
+    std::vector< uint8_t > const data(k_blk, 0xA5);
+    std::vector< uint8_t > buf(data);
+    iovec iov{.iov_base = buf.data(), .iov_len = k_blk};
+    auto const w = disk->sync_iov(UBLK_IO_OP_WRITE, &iov, 1, 3 * k_blk);
+    ASSERT_TRUE(w.has_value()) << w.error().message();
+    EXPECT_EQ(w.value(), k_blk);
+
+    std::fill(buf.begin(), buf.end(), 0);
+    auto const r = disk->sync_iov(UBLK_IO_OP_READ, &iov, 1, 3 * k_blk);
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r.value(), k_blk);
+    EXPECT_EQ(buf, data);
+}
+
+TEST(CraftDisk, SyncVectoredRoundTrip) {
+    auto disk = local_disk();
+    std::vector< uint8_t > a(k_blk, 0x11), b(k_blk, 0x22);
+    iovec w_iovs[2] = {{.iov_base = a.data(), .iov_len = k_blk}, {.iov_base = b.data(), .iov_len = k_blk}};
+    auto const w = disk->sync_iov(UBLK_IO_OP_WRITE, w_iovs, 2, 8 * k_blk);
+    ASSERT_TRUE(w.has_value()) << w.error().message();
+    EXPECT_EQ(w.value(), 2 * k_blk);
+
+    std::vector< uint8_t > ra(k_blk, 0), rb(k_blk, 0);
+    iovec r_iovs[2] = {{.iov_base = ra.data(), .iov_len = k_blk}, {.iov_base = rb.data(), .iov_len = k_blk}};
+    auto const r = disk->sync_iov(UBLK_IO_OP_READ, r_iovs, 2, 8 * k_blk);
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r.value(), 2 * k_blk);
+    EXPECT_EQ(ra, a);
+    EXPECT_EQ(rb, b);
+}
+
+// What RAID0 relies on to tell a fresh leg from one it already initialised: a never-written block reads as zeros.
+TEST(CraftDisk, SyncReadNeverWrittenIsZero) {
+    auto disk = local_disk();
+    std::vector< uint8_t > buf(k_blk, 0xFF);
+    iovec iov{.iov_base = buf.data(), .iov_len = k_blk};
+    auto const r = disk->sync_iov(UBLK_IO_OP_READ, &iov, 1, 0);
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r.value(), k_blk);
+    EXPECT_EQ(buf, std::vector< uint8_t >(k_blk, 0));
+}
+
+TEST(CraftDisk, SyncOpsWithoutData) {
+    auto disk = local_disk();
+    auto const flush = disk->sync_iov(UBLK_IO_OP_FLUSH, nullptr, 0, 0);
+    ASSERT_TRUE(flush.has_value()) << flush.error().message();
+    EXPECT_EQ(flush.value(), 0U);
+
+    std::vector< uint8_t > buf(k_blk, 0);
+    iovec iov{.iov_base = buf.data(), .iov_len = k_blk};
+    auto const unsupported = std::make_error_condition(std::errc::operation_not_supported);
+    auto const invalid = std::make_error_condition(std::errc::invalid_argument);
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_DISCARD, &iov, 1, 0)), unsupported);
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_WRITE_ZEROES, &iov, 1, 0)), unsupported);
+    EXPECT_EQ(error_of(disk->sync_iov(0xFF, &iov, 1, 0)), invalid);
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_WRITE, &iov, 1, -1)), invalid);
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_WRITE, &iov, 0, 0)), invalid);
+    iovec empty{.iov_base = buf.data(), .iov_len = 0};
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_WRITE, &empty, 1, 0)), invalid);
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_READ, &empty, 1, 0)), invalid);
+}
+
+// Nothing bounds sync_iov's callers the way the kernel bounds async_iov, so the disk itself refuses IO past its end.
+TEST(CraftDisk, SyncStaysInsideTheVolume) {
+    auto disk = local_disk();
+    auto const end = static_cast< off_t >(disk->capacity());
+    std::vector< uint8_t > buf(2 * k_blk, 0x5A);
+    iovec one{.iov_base = buf.data(), .iov_len = k_blk};
+    iovec two{.iov_base = buf.data(), .iov_len = 2 * k_blk};
+    auto const invalid = std::make_error_condition(std::errc::invalid_argument);
+
+    auto const last = disk->sync_iov(UBLK_IO_OP_WRITE, &one, 1, end - k_blk);
+    ASSERT_TRUE(last.has_value()) << "the last block is inside: " << last.error().message();
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_WRITE, &two, 1, end - k_blk)), invalid) << "straddles the end";
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_WRITE, &one, 1, end)), invalid) << "starts at the end";
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_READ, &one, 1, end)), invalid) << "starts at the end";
+}
+
+// Nor does anything bound a sync caller's length (RAID0 forwards whatever it is given), and a replica drops the
+// connection over an oversized request, so the disk refuses more than max_tx() up front. The largest whole number
+// of blocks within max_tx() goes through; one block more is refused, before anything is sent.
+TEST(CraftDisk, SyncRefusesMoreThanMaxTx) {
+    auto disk = local_disk();
+    uint64_t const fits = disk->max_tx() / k_blk * k_blk;
+    ASSERT_GT(fits, 0U);
+    std::vector< uint8_t > buf(fits + k_blk, 0x3C);
+    iovec max{.iov_base = buf.data(), .iov_len = fits};
+    iovec over{.iov_base = buf.data(), .iov_len = fits + k_blk};
+    auto const invalid = std::make_error_condition(std::errc::invalid_argument);
+
+    auto const w = disk->sync_iov(UBLK_IO_OP_WRITE, &max, 1, 0);
+    ASSERT_TRUE(w.has_value()) << w.error().message();
+    EXPECT_EQ(w.value(), fits);
+    auto const r = disk->sync_iov(UBLK_IO_OP_READ, &max, 1, 0);
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r.value(), fits);
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_WRITE, &over, 1, 0)), invalid) << "one block over max_tx";
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_READ, &over, 1, 0)), invalid) << "one block over max_tx";
+}
+
+// A multi-partition CRAFT volume: the UBD stripes a RAID0 over one craft disk per partition. Building it reads each
+// leg's superblock (zeros on a fresh volume) and writes a new one -- before sync_iov existed, the base class aborted
+// right there (block_hammer BH-016). I/O striped across the legs round-trips, and an array reopened over the same
+// legs loads the superblocks the first one wrote.
+TEST(CraftDisk, Raid0OverCraftLegs) {
+    constexpr uint32_t k_stripe = 64 * 1024;
+    auto const uuid = boost::uuids::random_generator()();
+    std::vector< ublkpp::disk_handle > const legs{local_disk(), local_disk(), local_disk()};
+
+    auto raid = ublkpp::make_raid0_disk(uuid, k_stripe, std::vector< ublkpp::disk_handle >(legs));
+    ASSERT_TRUE(raid);
+
+    // One write across the boundary between the first two legs' stripes.
+    std::vector< uint8_t > data(2 * k_blk);
+    for (std::size_t i = 0; i < data.size(); ++i)
+        data[i] = static_cast< uint8_t >(i * 7);
+    std::vector< uint8_t > buf(data);
+    iovec iov{.iov_base = buf.data(), .iov_len = buf.size()};
+    off_t const addr = k_stripe - k_blk;
+    auto const w = raid->sync_iov(UBLK_IO_OP_WRITE, &iov, 1, addr);
+    ASSERT_TRUE(w.has_value()) << w.error().message();
+    EXPECT_EQ(w.value(), data.size());
+
+    // Each leg holds the superblock RAID0 wrote at its head, naming the array and the leg's place in it.
+    for (uint16_t i = 0; i < legs.size(); ++i) {
+        ublkpp::raid0::SuperBlock sb{};
+        iovec sb_iov{.iov_base = &sb, .iov_len = sizeof(sb)};
+        auto const r = legs[i]->sync_iov(UBLK_IO_OP_READ, &sb_iov, 1, 0);
+        ASSERT_TRUE(r.has_value()) << "leg " << i << ": " << r.error().message();
+        EXPECT_EQ(0, std::memcmp(sb.header.uuid, uuid.data, sizeof(sb.header.uuid))) << "leg " << i;
+        EXPECT_EQ(be16toh(sb.header.version), ublkpp::raid0::k_sb_version) << "leg " << i;
+        EXPECT_EQ(be16toh(sb.fields.stripe_off), i);
+        EXPECT_EQ(be32toh(sb.fields.stripe_size), k_stripe) << "leg " << i;
+    }
+
+    raid.reset();
+    raid = ublkpp::make_raid0_disk(uuid, k_stripe, std::vector< ublkpp::disk_handle >(legs));
+    ASSERT_TRUE(raid);
+    std::fill(buf.begin(), buf.end(), 0);
+    auto const r = raid->sync_iov(UBLK_IO_OP_READ, &iov, 1, addr);
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(buf, data);
+}
+
+// A CRAFT leg's max_tx comes from its volume and can be smaller than a RAID0 stripe. An IO inside one stripe goes
+// entirely to one leg, so the array must not advertise more than that leg accepts (it used to advertise
+// leg max_tx * legs). An IO of the array's full max_tx, placed inside one stripe, then round-trips on that leg.
+TEST(CraftDisk, Raid0CapsMaxTxToASmallCraftLeg) {
+    constexpr uint32_t k_stripe = 64 * 1024;
+    constexpr uint32_t k_leg_max_tx = 16 * 1024;
+    auto small_leg = [] {
+        return ublkpp::make_craft_disk_local(boost::uuids::random_generator()(), /*n=*/3, k_blk, uint64_t{64} << 20,
+                                             k_leg_max_tx);
+    };
+    std::vector< ublkpp::disk_handle > const legs{small_leg(), small_leg(), small_leg()};
+    auto const leg_max_tx = legs[0]->max_tx();
+    ASSERT_GT(leg_max_tx, 0U);
+    ASSERT_LT(leg_max_tx, k_stripe) << "the leg must take less than one stripe for this test to mean anything";
+
+    auto raid =
+        ublkpp::make_raid0_disk(boost::uuids::random_generator()(), k_stripe, std::vector< ublkpp::disk_handle >(legs));
+    ASSERT_TRUE(raid);
+    EXPECT_EQ(raid->max_tx(), leg_max_tx);
+
+    std::vector< uint8_t > data(raid->max_tx());
+    for (std::size_t i = 0; i < data.size(); ++i)
+        data[i] = static_cast< uint8_t >(i * 13);
+    std::vector< uint8_t > buf(data);
+    iovec iov{.iov_base = buf.data(), .iov_len = buf.size()};
+    auto const w = raid->sync_iov(UBLK_IO_OP_WRITE, &iov, 1, 0); // array offset 0 = the start of leg 0's stripe
+    ASSERT_TRUE(w.has_value()) << w.error().message();
+    std::fill(buf.begin(), buf.end(), 0);
+    auto const r = raid->sync_iov(UBLK_IO_OP_READ, &iov, 1, 0);
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(buf, data);
+}
+
 int main(int argc, char* argv[]) {
     int parsed_argc = argc;
     ::testing::InitGoogleTest(&parsed_argc, argv);
@@ -400,6 +597,124 @@ TEST(CraftDisk, SessionEndedPolicyDeclinesFailsTheIOAndKeepsTheOtherOwner) {
         << "the other client still owns the volume";
 
     (void)mock.poll(1 << 20, std::chrono::milliseconds{100});
+}
+
+// sync_iov is admitted like async_iov: while a re-login holds IO it issues nothing (with no ring to be held on, it
+// fails at once), and once the disk has logged in again it reads and writes in the new session.
+TEST(CraftDisk, SyncIoWhileAReloginHoldsFailsAtOnce) {
+    auto const vol = boost::uuids::random_generator()();
+    auto cluster = craft::make_local_cluster(vol, 3, k_rl_page, k_rl_capacity);
+    // Declared before the disk, so they outlive its destructor, which joins the re-login thread that reads them.
+    std::atomic< bool > asked{false};
+    std::atomic< bool > decide{false};
+    auto disk = ublkpp::make_craft_disk_local(cluster, vol);
+    ASSERT_FALSE(ublkpp::craft_disk::set_relogin_policy(*disk, [&] {
+        asked = true; // the re-login holds IO until the policy answers
+        while (!decide)
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        return true;
+    }));
+    ublkpp::MockUblksrv mock(disk, /*q_depth=*/4, /*nr_queues=*/1);
+    std::vector< ublkpp::MockUblksrv::Completion > done;
+    bool held = false; // the write the re-login holds has been submitted
+    // On every exit, a failed ASSERT included: answer the policy, then reap the held write before the mock (and its
+    // ring) goes away. The held write completes only once the re-login is done with the policy and the gate.
+    struct finish_on_exit {
+        std::atomic< bool >& decide;
+        bool const& held;
+        std::vector< ublkpp::MockUblksrv::Completion > const& done;
+        ublkpp::MockUblksrv& mock;
+        ~finish_on_exit() {
+            decide = true;
+            if (!held || !done.empty()) return;
+            auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+            while (mock.poll(1, std::chrono::milliseconds{10}).empty() && std::chrono::steady_clock::now() < deadline) {
+            }
+        }
+    } const finish{decide, held, done, mock};
+
+    EXPECT_GT(write_block(mock, 0, 0, 0x61), 0);
+    auto rival = end_session(cluster);
+
+    // This write fails STALE_TERM and starts a re-login, which holds it while the policy decides.
+    auto* held_buf = static_cast< uint8_t* >(mock.io_buf(1));
+    std::memset(held_buf, 0x62, k_rl_page);
+    ASSERT_TRUE(mock.submit_io(1, UBLK_IO_OP_WRITE, 1 * k_rl_sectors, k_rl_sectors, held_buf).has_value());
+    held = true;
+    auto reap_until = [&](auto pred) {
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (!pred() && std::chrono::steady_clock::now() < deadline) {
+            auto const c = mock.poll(1, std::chrono::milliseconds{10});
+            done.insert(done.end(), c.begin(), c.end());
+        }
+        return pred();
+    };
+    ASSERT_TRUE(reap_until([&] { return asked.load(); })) << "the write started a re-login";
+
+    std::vector< uint8_t > buf(k_rl_page, 0x63);
+    iovec iov{.iov_base = buf.data(), .iov_len = k_rl_page};
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_WRITE, &iov, 1, 2 * k_rl_page)),
+              std::make_error_condition(std::errc::io_error))
+        << "nothing issued while the re-login holds IO";
+
+    decide = true;
+    ASSERT_TRUE(reap_until([&] { return !done.empty(); })) << "the held write completes";
+    EXPECT_EQ(done.front().tag, 1);
+    EXPECT_GT(done.front().result, 0);
+    EXPECT_EQ(ublkpp::craft_disk::relogins(*disk), 1u);
+
+    std::fill(buf.begin(), buf.end(), 0xFF);
+    auto const r = disk->sync_iov(UBLK_IO_OP_READ, &iov, 1, 2 * k_rl_page);
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(buf, std::vector< uint8_t >(k_rl_page, 0)) << "the refused write never reached the volume";
+    std::fill(buf.begin(), buf.end(), 0x64);
+    auto const w = disk->sync_iov(UBLK_IO_OP_WRITE, &iov, 1, 2 * k_rl_page);
+    ASSERT_TRUE(w.has_value()) << w.error().message();
+    EXPECT_TRUE(block_reads_back(mock, 2, 2, 0x64)) << "a sync write in the new session";
+    EXPECT_TRUE(block_reads_back(mock, 3, 1, 0x62)) << "the held write";
+
+    (void)mock.poll(1 << 20, std::chrono::milliseconds{100});
+}
+
+// A sync request that finds the session ended starts the re-login itself, as async_iov does: it still fails (it has
+// no ring to be held on), but a sync-only caller, such as RAID assembly, then works in the new session.
+TEST(CraftDisk, SyncIoSessionEndedStartsARelogin) {
+    auto const vol = boost::uuids::random_generator()();
+    auto cluster = craft::make_local_cluster(vol, 3, k_rl_page, k_rl_capacity);
+    std::atomic< int > asked{0}; // declared before the disk, which joins the re-login thread that reads it
+    auto disk = ublkpp::make_craft_disk_local(cluster, vol);
+    ASSERT_FALSE(ublkpp::craft_disk::set_relogin_policy(*disk, [&] { return ++asked, true; }));
+
+    std::vector< uint8_t > buf(k_rl_page, 0x71);
+    iovec iov{.iov_base = buf.data(), .iov_len = k_rl_page};
+    ASSERT_TRUE(disk->sync_iov(UBLK_IO_OP_WRITE, &iov, 1, 0).has_value());
+    auto rival = end_session(cluster);
+
+    std::fill(buf.begin(), buf.end(), 0x72);
+    EXPECT_EQ(error_of(disk->sync_iov(UBLK_IO_OP_WRITE, &iov, 1, k_rl_page)),
+              std::make_error_condition(std::errc::io_error))
+        << "the request that met the ended session fails";
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (ublkpp::craft_disk::relogins(*disk) == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    ASSERT_EQ(ublkpp::craft_disk::relogins(*disk), 1u) << "it started a re-login";
+    EXPECT_EQ(asked.load(), 1);
+
+    // The count rises just before the re-login lowers its hold, and a sync request refused under the hold issues
+    // nothing, so retry briefly until the hold is gone.
+    auto w = disk->sync_iov(UBLK_IO_OP_WRITE, &iov, 1, k_rl_page);
+    while (!w.has_value() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        w = disk->sync_iov(UBLK_IO_OP_WRITE, &iov, 1, k_rl_page);
+    }
+    ASSERT_TRUE(w.has_value()) << "a sync write in the new session: " << w.error().message();
+    std::fill(buf.begin(), buf.end(), 0);
+    auto const r = disk->sync_iov(UBLK_IO_OP_READ, &iov, 1, k_rl_page);
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(buf, std::vector< uint8_t >(k_rl_page, 0x72));
+    std::fill(buf.begin(), buf.end(), 0);
+    ASSERT_TRUE(disk->sync_iov(UBLK_IO_OP_READ, &iov, 1, 0).has_value());
+    EXPECT_EQ(buf, std::vector< uint8_t >(k_rl_page, 0x71)) << "the first session's write";
 }
 
 namespace {

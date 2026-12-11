@@ -12,11 +12,22 @@ TEST(Raid0, DeviceSmallerThanStripeSizeThrows) {
                  std::runtime_error);
 }
 
-// M2: if every child device reports max_tx() == 0, max_sectors collapses to 0 via the std::min
-// loop and the subsequent volume alignment divides by zero. The constructor must throw.
+// M2: if every child device reports max_tx() == 0, max_sectors would collapse to 0 and the volume
+// alignment would divide by zero. Such legs cannot take the superblock IO either, so the constructor
+// rejects them up front, before any superblock IO (no reads or writes expected).
 TEST(Raid0, ZeroMaxSectorsThrows) {
-    auto device_a = CREATE_DISK((TestParams{.capacity = 2 * Gi, .max_io = 0}));
-    auto device_b = CREATE_DISK((TestParams{.capacity = 2 * Gi, .max_io = 0}));
+    auto device_a = CREATE_DISK_F((TestParams{.capacity = 2 * Gi, .max_io = 0}), true, false, true, false);
+    auto device_b = CREATE_DISK_F((TestParams{.capacity = 2 * Gi, .max_io = 0}), true, false, true, false);
+    EXPECT_THROW(ublkpp::make_raid0_disk(boost::uuids::random_generator()(), 32 * Ki,
+                                         std::vector< std::shared_ptr< ublk_disk > >{device_a, device_b}),
+                 std::runtime_error);
+}
+
+// A leg whose max_tx is smaller than the 4 KiB superblock cannot take the superblock IO in one request. All legs are
+// checked before any superblock IO, so the healthy leg is left untouched too (no reads or writes expected on either).
+TEST(Raid0, LegMaxTxBelowSuperblockThrows) {
+    auto device_a = CREATE_DISK_F((TestParams{.capacity = Gi}), true, false, true, false);
+    auto device_b = CREATE_DISK_F((TestParams{.capacity = Gi, .max_io = 2 * Ki}), true, false, true, false);
     EXPECT_THROW(ublkpp::make_raid0_disk(boost::uuids::random_generator()(), 32 * Ki,
                                          std::vector< std::shared_ptr< ublk_disk > >{device_a, device_b}),
                  std::runtime_error);

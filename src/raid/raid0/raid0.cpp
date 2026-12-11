@@ -51,6 +51,9 @@ class Raid0Disk : public ublk_disk {
 
     uint32_t _stripe_size{0};
     uint64_t _stride_width{0}; // L1: widened to uint64_t; large configs (e.g. 128MiB × 64) overflow uint32_t
+    // The max IO this array reported before the per-leg max_tx cap. Its capacity is rounded to it, and a
+    // parent RAID0 rounds its own capacity using it in place of our (capped) max_tx, so nested arrays keep their size.
+    uint64_t _pre_cap_max_tx{0};
 
     io_result __distribute(std::array< StripeAccum, _max_stripe_cnt >& sub_cmds, iovec* iov, uint64_t addr,
                            auto&& func) const;
@@ -87,6 +90,14 @@ Raid0Disk::Raid0Disk(boost::uuids::uuid const& uuid, uint32_t const stripe_size_
     if (disks.size() > _max_stripe_cnt)
         throw std::invalid_argument(
             fmt::format("Raid0Disk: too many disks ({}), max is {}", disks.size(), _max_stripe_cnt));
+    // Every leg must take the superblock IO (one raid0::SuperBlock) in a single request. Checked for all legs before
+    // any superblock IO, so a leg that is too small never leaves superblocks behind on the others. This also keeps
+    // the array's max IO (computed below from the smallest leg max_tx) at or above 4 KiB.
+    for (auto const& device : disks) {
+        if (device->max_tx() < sizeof(raid0::SuperBlock))
+            throw std::runtime_error(fmt::format("Raid0Disk: {} max_tx ({}B) is smaller than the {}B superblock",
+                                                 *device, device->max_tx(), sizeof(raid0::SuperBlock)));
+    }
     // Discover overall Device parameters
     auto& our_params = *params();
     our_params.types |= UBLK_PARAM_TYPE_DISCARD;
@@ -94,6 +105,8 @@ Raid0Disk::Raid0Disk(boost::uuids::uuid const& uuid, uint32_t const stripe_size_
     _direct_io = true;
 
     auto alt_stripe = false;
+    uint64_t min_leg_tx{UINT64_MAX}; // smallest max_tx() of any leg; bounds max_sectors once _stripe_size is final
+    uint64_t min_leg_align_tx{UINT64_MAX}; // the same, but a RAID0 leg counts with its pre-cap max_tx
     our_params.basic.physical_bs_shift = ilog2(stripe_size_bytes);
     our_params.basic.io_opt_shift = ilog2(_stride_width);
     for (auto&& device : disks) {
@@ -102,8 +115,9 @@ Raid0Disk::Raid0Disk(boost::uuids::uuid const& uuid, uint32_t const stripe_size_
             std::min< uint64_t >(our_params.basic.dev_sectors, device->capacity() >> SECTOR_SHIFT);
         our_params.basic.logical_bs_shift =
             std::max(our_params.basic.logical_bs_shift, static_cast< uint8_t >(ilog2(device->block_size())));
-        our_params.basic.max_sectors = std::min(
-            our_params.basic.max_sectors, static_cast< uint32_t >((device->max_tx() >> SECTOR_SHIFT) * disks.size()));
+        min_leg_tx = std::min< uint64_t >(min_leg_tx, device->max_tx());
+        auto const* const nested = dynamic_cast< Raid0Disk const* >(device.get());
+        min_leg_align_tx = std::min< uint64_t >(min_leg_align_tx, nested ? nested->_pre_cap_max_tx : device->max_tx());
 
         if (!device->can_discard()) our_params.types &= ~UBLK_PARAM_TYPE_DISCARD;
 
@@ -131,6 +145,25 @@ Raid0Disk::Raid0Disk(boost::uuids::uuid const& uuid, uint32_t const stripe_size_
     // Recompute io_opt_shift to match the corrected stride width.
     our_params.basic.io_opt_shift = ilog2(_stride_width);
 
+    // Cap the array's max IO so no leg is ever handed more than its own max_tx (T). An L-byte IO gives one leg at
+    // most floor(L / stride) * stripe + min(stripe, L % stride) bytes -- the worst case starts on that leg's stripe
+    // boundary -- so the largest L that never exceeds T is floor(T / stripe) * stride + T % stripe. That is
+    // T * legs only when T is a whole number of stripes; a leg whose max_tx is smaller than a stripe, or not a
+    // multiple of it (e.g. a CRAFT leg), would otherwise be sent IOs larger than it accepts. Uses the final
+    // _stripe_size (after any on-disk correction). It grows with T, so the smallest leg's max_tx bounds every leg.
+    //
+    // The capacity is still rounded (below) to the value max_sectors had before this cap existed,
+    // min(max_sectors, T * legs), so an existing array keeps its size; the cap only limits the IO size. A leg that is
+    // itself a RAID0 counts with the max_tx it had before its own cap (min_leg_align_tx), so a RAID0 nested in a RAID0
+    // keeps its size at any depth. Non-zero: a plain leg passed the superblock check above, and a RAID0 leg's
+    // _pre_cap_max_tx is at least that much.
+    uint64_t const capacity_align_sectors =
+        std::min< uint64_t >(our_params.basic.max_sectors, (min_leg_align_tx >> SECTOR_SHIFT) * _stripe_array.size());
+    _pre_cap_max_tx = capacity_align_sectors << SECTOR_SHIFT;
+    auto const max_io_bytes = (min_leg_tx / _stripe_size) * _stride_width + (min_leg_tx % _stripe_size);
+    our_params.basic.max_sectors =
+        static_cast< uint32_t >(std::min< uint64_t >(our_params.basic.max_sectors, max_io_bytes >> SECTOR_SHIFT));
+
     // Finally we'll calculate the volume size as a multiple of the smallest array device
     // and adjust to account for the superblock we will write at the HEAD of each array device.
     // To keep things simple, we'll just use the first chunk from each device for ourselves.
@@ -152,16 +185,16 @@ Raid0Disk::Raid0Disk(boost::uuids::uuid const& uuid, uint32_t const stripe_size_
                         our_params.basic.dev_sectors, stripe_size_sectors));
     our_params.basic.dev_sectors -= stripe_size_sectors;
     our_params.basic.dev_sectors *= _stripe_array.size();
-    // M2: guard against division by zero if max_sectors is 0 (e.g. child device reported max_tx()==0).
-    if (our_params.basic.max_sectors == 0)
-        throw std::runtime_error("Raid0Disk: max_sectors is zero; child device reported max_tx() == 0");
     if ((max_tx() + _stripe_size - 1) / _stripe_size > k_max_iovecs_per_stripe)
         throw std::invalid_argument(
             fmt::format("Raid0Disk: ceil(max_io_size/stripe_size)={} exceeds k_max_iovecs_per_stripe={}; "
                         "reduce max_io_size or increase stripe_size",
                         (max_tx() + _stripe_size - 1) / _stripe_size, k_max_iovecs_per_stripe));
-    // Align size to max_sector size
-    our_params.basic.dev_sectors -= (our_params.basic.dev_sectors % our_params.basic.max_sectors);
+    // Align size to the pre-cap max_sectors (see capacity_align_sectors), so existing arrays keep their size
+    our_params.basic.dev_sectors -= (our_params.basic.dev_sectors % capacity_align_sectors);
+    // A leg max_tx that isn't a whole number of blocks leaves that size ending inside a block, which no valid request
+    // can reach: round down to whole logical blocks (a no-op for every block-aligned layout).
+    our_params.basic.dev_sectors -= (our_params.basic.dev_sectors % (block_size() >> SECTOR_SHIFT));
 
     if (can_discard()) {
         our_params.discard.discard_granularity = std::max(our_params.discard.discard_granularity, block_size());

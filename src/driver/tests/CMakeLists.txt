@@ -23,6 +23,7 @@ add_executable(test_craftdisk)
 target_sources(test_craftdisk PRIVATE
    test_craftdisk.cpp
   $<TARGET_OBJECTS:craft_disk>
+  $<TARGET_OBJECTS:raid0>
   $<TARGET_OBJECTS:ublk_disk>
   $<TARGET_OBJECTS:ublk_metrics>
   $<TARGET_OBJECTS:logging>
