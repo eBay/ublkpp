@@ -69,10 +69,7 @@ struct UblkIOMetrics : public sisl::MetricsGroup {
             _queued_writes.load(std::memory_order_seq_cst) == 0 && _queued_other.load(std::memory_order_seq_cst) == 0;
     }
 
-    // Blocks until all_idle(), checking every `poll`, and calls `still_waiting(waited)` every `report_every` while it
-    // waits. Called before STOP_DEV: the kernel waits there for every request the server holds, which only a queue
-    // thread can complete, so an op stuck in the backing device must be waited for here, where a signal can still
-    // end the process, and not inside STOP_DEV, where it can't.
+    // Blocks until all_idle(), checking every `poll`, and calls `still_waiting(waited)` every `report_every`.
     void wait_until_idle(std::chrono::milliseconds poll, std::chrono::milliseconds report_every,
                          std::function< void(std::chrono::milliseconds waited) > const& still_waiting) const;
 };

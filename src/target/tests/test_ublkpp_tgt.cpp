@@ -55,11 +55,9 @@ struct TrackedDisk : ublkpp::ublk_disk {
 };
 
 // ---------------------------------------------------------------------------
-// Shutdown drain: all_idle() predicate
+// Removal: wait_until_idle() and the removal gate
 // ---------------------------------------------------------------------------
 
-// destroy() waits here, not in STOP_DEV, for in-flight I/O: an op stuck in the backing device must leave the process
-// killable (block_hammer BH-022).
 TEST(ShutdownDrain, WaitUntilIdleReturnsAtOnceWhenIdle) {
     ublkpp::UblkIOMetrics m{"test-shutdown-wait-1"};
     int reports = 0;
@@ -90,18 +88,43 @@ TEST(RemovalGate, ServesUntilRemovalThenFails) {
     std::atomic< int > destroy_count{0};
     auto tgt = ublkpp::ublkpp_tgt_test_peer::make(std::make_shared< TrackedDisk >(destroy_count));
     EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::io_gate(tgt), "serve");
-    ublkpp::ublkpp_tgt_test_peer::close_removal_gate(tgt);
+    ublkpp::ublkpp_tgt_test_peer::drain_for_removal(tgt);
     EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::io_gate(tgt), "fail");
+    tgt.begin_shutdown();
+}
+
+TEST(RemovalGate, ClosesBeforeWaitingForInFlightIo) {
+    std::atomic< int > destroy_count{0};
+    auto tgt = ublkpp::ublkpp_tgt_test_peer::make(std::make_shared< TrackedDisk >(destroy_count));
+    auto& m = ublkpp::ublkpp_tgt_test_peer::metrics(tgt);
+    m._queued_writes.fetch_add(1, std::memory_order_seq_cst);
+    std::atomic< bool > drained{false};
+    std::thread remover([&] {
+        ublkpp::ublkpp_tgt_test_peer::drain_for_removal(tgt);
+        drained.store(true);
+    });
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (ublkpp::ublkpp_tgt_test_peer::io_gate(tgt) != "fail" && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::io_gate(tgt), "fail");
+    EXPECT_FALSE(drained.load());
+    m._queued_writes.fetch_sub(1, std::memory_order_seq_cst);
+    remover.join();
+    EXPECT_TRUE(drained.load());
     tgt.begin_shutdown();
 }
 
 TEST(RemovalGate, ShutdownDropWinsOverRemovalFail) {
     std::atomic< int > destroy_count{0};
     auto tgt = ublkpp::ublkpp_tgt_test_peer::make(std::make_shared< TrackedDisk >(destroy_count));
-    ublkpp::ublkpp_tgt_test_peer::close_removal_gate(tgt);
+    ublkpp::ublkpp_tgt_test_peer::drain_for_removal(tgt);
     tgt.begin_shutdown();
     EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::io_gate(tgt), "drop");
 }
+
+// ---------------------------------------------------------------------------
+// Shutdown drain: all_idle() predicate
+// ---------------------------------------------------------------------------
 
 TEST(ShutdownDrain, AllIdleTrueInitially) {
     ublkpp::UblkIOMetrics m{"test-shutdown-idle-1"};

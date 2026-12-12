@@ -26,8 +26,8 @@ struct ublkpp_tgt_test_peer {
     // Returns the I/O metrics for direct counter manipulation in tests.
     static UblkIOMetrics& metrics(ublkpp_tgt& tgt);
 
-    // Sets the removal gate as remove() does before it waits for in-flight I/O.
-    static void close_removal_gate(ublkpp_tgt& tgt);
+    // Runs remove()'s pre-STOP_DEV step: closes the removal gate, then waits for in-flight I/O.
+    static void drain_for_removal(ublkpp_tgt& tgt);
 
     // What a new op would meet in __handle_io_async: "serve", "drop" (shutdown) or "fail" (removal).
     static std::string_view io_gate(ublkpp_tgt& tgt);

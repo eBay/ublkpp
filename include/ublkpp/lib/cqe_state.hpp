@@ -60,7 +60,9 @@ struct async_io {
     // reallocates when size < capacity, so cqe_state* pointers in SQE user_data stay stable.
     std::vector< cqe_state > _pool{};
     int _tag{-1};   // set in tgt __handle_io_async; read by run_queue_loop on error
-    uint8_t _op{0}; // the op's UBLK_IO_OP_*, set and read alongside _tag (its in-flight counter)
+    uint8_t _op{0}; // UBLK_IO_OP_*, selects the in-flight counter run_queue_loop releases on error
+    // Set once the tag is completed; a fan-out parent can still resume after a child's throw was reported.
+    bool _retired{false};
 
     // Allocates a fresh cqe_state in the _pool and returns a stable pointer to it.
     cqe_state* next_state();

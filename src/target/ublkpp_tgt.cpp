@@ -102,11 +102,12 @@ static void submit_probe_timeout(ublksrv_queue const* q) {
 // device->async_iov returns, so the scope is already empty when the loop exits. on_empty()
 // completes synchronously via its fast path.
 
-// An op whose backing device threw after suspending: sisl's disk_task rethrows out of whichever resume() drives it
-// (here, the queue loop's), so its __handle_io_async frame never resumes, never decrements its in-flight counter and
-// never completes its tag. Do both here, once: left up, the counter would keep remove()'s wait for in-flight I/O (and
-// wait_for_drain()) from ever ending. The frame stays suspended; its tag is completed, so no I/O hangs on it.
-static void fail_thrown_io(ublksrv_queue const* q, async_io const& io) {
+// A backend throw after suspension escapes through the resumer (sisl's disk_task rethrows), so its
+// __handle_io_async frame may never resume to release the counter and complete the tag. Known limits on that path,
+// reachable only if an I/O coroutine throws: the unresumed frame keeps scope.on_empty() from completing, and a
+// fan-out sibling still in flight can complete into the reissued tag's _pool.
+static void fail_thrown_io(ublksrv_queue const* q, async_io& io) {
+    if (std::exchange(io._retired, true)) return;
     auto* qs = static_cast< ublkpp_queue_state* >(q->private_data);
     qs->tgt->metrics.record_queue_depth_change(q, io._op, false);
     qs->tgt->metrics.record_io_error(io._op);
@@ -362,6 +363,7 @@ static exec::task< void > __handle_io_async(ublksrv_queue const* q, ublk_io_data
     auto io = reinterpret_cast< async_io* >(data->private_data);
     io->_pool.clear();
     io->_tag = data->tag;
+    io->_retired = false;
 
     auto const op = ublksrv_get_op(data->iod);
     io->_op = static_cast< uint8_t >(op);
@@ -380,9 +382,8 @@ static exec::task< void > __handle_io_async(ublksrv_queue const* q, ublk_io_data
     // -EAGAIN instead maps to BLK_STS_AGAIN, which the block layer logs as "nonblocking retry error"
     // and fails.
     //
-    // Removal gate (destroy()): FAIL every new op with -EIO, completed, so it neither keeps destroy()'s wait for
-    // in-flight I/O from ending nor holds up STOP_DEV. The same seq_cst argument as above: either destroy()'s wait sees
-    // this op's increment, or this check sees _removing=true.
+    // Removal gate: FAIL (complete with -EIO) rather than drop, since a dropped op would hold up STOP_DEV. Same seq_cst
+    // argument: either drain_for_removal() sees this op's increment, or this check sees _removing.
     switch (qs->tgt->gate()) {
     case ublkpp_tgt_impl::io_gate::serve:
         break;
@@ -413,9 +414,7 @@ static exec::task< void > __handle_io_async(ublksrv_queue const* q, ublk_io_data
         // frame is alive across co_await, so the iov is valid through the whole IO lifetime.
         iovec iov{.iov_base = reinterpret_cast< void* >(iod->addr), .iov_len = iod->nr_sectors << SECTOR_SHIFT};
         auto const io_start = std::chrono::steady_clock::now();
-        // A throw before the backing device's task first suspends ends here as -EIO, so the counter below is still
-        // decremented and the tag completed exactly once. A throw after it suspended can't reach this catch (sisl's
-        // disk_task rethrows out of the resumer): run_queue_loop() handles that one, in fail_thrown_io().
+        // Catches only a throw before the backend first suspends; later ones go to fail_thrown_io().
         try {
             result = co_await device->async_iov(q, data, &iov, 1, iod->start_sector << SECTOR_SHIFT);
         } catch (std::exception const& e) {
@@ -446,6 +445,8 @@ static exec::task< void > __handle_io_async(ublksrv_queue const* q, ublk_io_data
         if (result >= 0) bytes_transferred = static_cast< uint32_t >(iov.iov_len);
     }
 
+    if (io->_retired) co_return;
+    io->_retired = true;
     qs->tgt->metrics.record_queue_depth_change(q, op, false);
     if (bytes_transferred > 0) qs->tgt->metrics.record_io_bytes(op, bytes_transferred);
 
@@ -670,9 +671,7 @@ ublkpp_tgt ublkpp_tgt_test_peer::make(disk_handle dev) {
 }
 void ublkpp_tgt_test_peer::try_drain(ublkpp_tgt& tgt) { tgt._p->try_drain(); }
 UblkIOMetrics& ublkpp_tgt_test_peer::metrics(ublkpp_tgt& tgt) { return tgt._p->metrics; }
-void ublkpp_tgt_test_peer::close_removal_gate(ublkpp_tgt& tgt) {
-    tgt._p->_removing.store(true, std::memory_order_seq_cst);
-}
+void ublkpp_tgt_test_peer::drain_for_removal(ublkpp_tgt& tgt) { tgt._p->drain_for_removal("test"); }
 std::string_view ublkpp_tgt_test_peer::io_gate(ublkpp_tgt& tgt) {
     switch (tgt._p->gate()) {
     case ublkpp_tgt_impl::io_gate::serve:
@@ -685,23 +684,23 @@ std::string_view ublkpp_tgt_test_peer::io_gate(ublkpp_tgt& tgt) {
     return "?";
 }
 
+// STOP_DEV blocks uninterruptibly until every request this server holds completes, so a request stuck in the backend
+// would leave the process unkillable there; waiting here keeps it killable (UBLK_F_USER_RECOVERY then requeues).
+void ublkpp_tgt_impl::drain_for_removal(std::string const& str_id) {
+    _removing.store(true, std::memory_order_seq_cst);
+    metrics.wait_until_idle(std::chrono::milliseconds{10}, std::chrono::seconds{10},
+                            [&str_id](std::chrono::milliseconds waited) {
+                                TLOGW("{}: waited {} s for in-flight I/O before stopping it; SIGKILL leaves the "
+                                      "device for a next daemon",
+                                      str_id, waited.count() / 1000)
+                            });
+}
+
 void ublkpp_tgt_impl::destroy() {
     auto const str_id = fmt::format("Device {} [uuid:{}]", device_path.native(), to_string(volume_uuid));
     // First send a signal to stop the ublk device and exit all I/O queues
     if (ublk_dev) {
-        // STOP_DEV waits in the kernel until every request this server holds completes, and only a queue thread can
-        // complete one. An op stuck in the backing device (a CRAFT write whose members are down or not answering)
-        // then left this thread in D state for good: the process couldn't even be killed, its exit waiting on the same
-        // kernel worker. Wait for in-flight I/O here instead, in userspace, where a signal still ends the process (the
-        // kernel then requeues the held requests for a next daemon under UBLK_F_USER_RECOVERY). New requests fail from
-        // here on (the removal gate in __handle_io_async), so steady traffic can't keep the wait from ending.
-        _removing.store(true, std::memory_order_seq_cst);
-        metrics.wait_until_idle(std::chrono::milliseconds{10}, std::chrono::seconds{10},
-                                [&str_id](std::chrono::milliseconds waited) {
-                                    TLOGW("{}: waited {} s for in-flight I/O before stopping it; SIGKILL leaves the "
-                                          "device for a next daemon",
-                                          str_id, waited.count() / 1000)
-                                });
+        drain_for_removal(str_id);
         TLOGD("Stopping {}", str_id)
         ublksrv_ctrl_stop_dev(ctrl_dev);
     }
