@@ -101,6 +101,20 @@ static void submit_probe_timeout(ublksrv_queue const* q) {
 // commands. We call ublksrv_complete_io at the end of __handle_io_async, after co_await
 // device->async_iov returns, so the scope is already empty when the loop exits. on_empty()
 // completes synchronously via its fast path.
+
+// A backend throw after suspension escapes through the resumer (sisl's disk_task rethrows), so its
+// __handle_io_async frame may never resume to release the counter and complete the tag. Known limits on that path,
+// reachable only if an I/O coroutine throws: the unresumed frame keeps scope.on_empty() from completing, and a
+// fan-out sibling still in flight can complete into the reissued tag's _pool.
+static void fail_thrown_io(ublksrv_queue const* q, async_io& io) {
+    if (std::exchange(io._retired, true)) return;
+    auto* qs = static_cast< ublkpp_queue_state* >(q->private_data);
+    qs->tgt->metrics.record_queue_depth_change(q, io._op, false);
+    qs->tgt->metrics.record_io_error(io._op);
+    ublksrv_complete_io(q, io._tag, -EIO);
+    if (qs->tgt->_shutting_down.load(std::memory_order_seq_cst)) qs->tgt->try_drain();
+}
+
 static exec::task< void > run_queue_loop(ublksrv_queue const* q, ublkpp_queue_state* qs) {
     auto* ring = q->ring_ptr;
     // clang-format off
@@ -156,10 +170,10 @@ static exec::task< void > run_queue_loop(ublksrv_queue const* q, ublkpp_queue_st
                         if (auto h = std::exchange(state->_waiter, {})) h.resume(); // per-state resume (disk_task path)
                     } catch (std::exception const& e) {
                         TLOGE("I/O threw exception: [{}]", e.what())
-                        if (state->_owner) ublksrv_complete_io(q, state->_owner->_tag, -EIO);
+                        if (state->_owner) fail_thrown_io(q, *state->_owner);
                     } catch (...) {
                         TLOGE("I/O threw unknown exception")
-                        if (state->_owner) ublksrv_complete_io(q, state->_owner->_tag, -EIO);
+                        if (state->_owner) fail_thrown_io(q, *state->_owner);
                     }
                 }
             } else {
@@ -323,6 +337,12 @@ static std::expected< std::filesystem::path, std::error_condition > start(std::s
     return res;
 }
 
+ublkpp_tgt_impl::io_gate ublkpp_tgt_impl::gate() const {
+    if (_shutting_down.load(std::memory_order_seq_cst)) return io_gate::drop;
+    if (_removing.load(std::memory_order_seq_cst)) return io_gate::fail;
+    return io_gate::serve;
+}
+
 // See all_idle() for the memory-ordering argument.
 void ublkpp_tgt_impl::try_drain() {
     if (!_shutting_down.load(std::memory_order_acquire)) return;
@@ -343,8 +363,10 @@ static exec::task< void > __handle_io_async(ublksrv_queue const* q, ublk_io_data
     auto io = reinterpret_cast< async_io* >(data->private_data);
     io->_pool.clear();
     io->_tag = data->tag;
+    io->_retired = false;
 
     auto const op = ublksrv_get_op(data->iod);
+    io->_op = static_cast< uint8_t >(op);
 
     // Increment before the shutdown gate: a concurrent drain check that sees counters==0 would
     // otherwise assign device = {} while we are still about to use the raw device* pointer.
@@ -359,10 +381,23 @@ static exec::task< void > __handle_io_async(ublksrv_queue const* q, ublk_io_data
     // requeues it to the next daemon under UBLK_F_USER_RECOVERY(_REISSUE) on exit. Completing with
     // -EAGAIN instead maps to BLK_STS_AGAIN, which the block layer logs as "nonblocking retry error"
     // and fails.
-    if (qs->tgt->_shutting_down.load(std::memory_order_seq_cst)) {
+    //
+    // Removal gate: FAIL (complete with -EIO) rather than drop, since a dropped op would hold up STOP_DEV. Same seq_cst
+    // argument: either drain_for_removal() sees this op's increment, or this check sees _removing.
+    switch (qs->tgt->gate()) {
+    case ublkpp_tgt_impl::io_gate::serve:
+        break;
+    case ublkpp_tgt_impl::io_gate::drop:
         qs->tgt->metrics.record_queue_depth_change(q, op, false); // undo pre-gate increment (no-op for FLUSH)
         TLOGD("Dropping I/O [tag:{:#0x}] during shutdown", data->tag)
         qs->tgt->try_drain(); // dropped op may be the last in-flight
+        co_return;
+    case ublkpp_tgt_impl::io_gate::fail:
+        qs->tgt->metrics.record_queue_depth_change(q, op, false); // undo pre-gate increment (no-op for FLUSH)
+        TLOGD("Failing I/O [tag:{:#0x}] while the device is removed", data->tag)
+        ublksrv_complete_io(q, data->tag, -EIO);
+        // A begin_shutdown() between gate() and the decrement above saw this op's count and skipped its idle drain.
+        if (qs->tgt->_shutting_down.load(std::memory_order_seq_cst)) qs->tgt->try_drain();
         co_return;
     }
 
@@ -379,7 +414,16 @@ static exec::task< void > __handle_io_async(ublksrv_queue const* q, ublk_io_data
         // frame is alive across co_await, so the iov is valid through the whole IO lifetime.
         iovec iov{.iov_base = reinterpret_cast< void* >(iod->addr), .iov_len = iod->nr_sectors << SECTOR_SHIFT};
         auto const io_start = std::chrono::steady_clock::now();
-        result = co_await device->async_iov(q, data, &iov, 1, iod->start_sector << SECTOR_SHIFT);
+        // Catches only a throw before the backend first suspends; later ones go to fail_thrown_io().
+        try {
+            result = co_await device->async_iov(q, data, &iov, 1, iod->start_sector << SECTOR_SHIFT);
+        } catch (std::exception const& e) {
+            TLOGE("I/O [tag:{:#0x}] threw: [{}]", data->tag, e.what())
+            result = -EIO;
+        } catch (...) {
+            TLOGE("I/O [tag:{:#0x}] threw an unknown exception", data->tag)
+            result = -EIO;
+        }
         auto const latency_us = static_cast< uint64_t >(
             std::chrono::duration_cast< std::chrono::microseconds >(std::chrono::steady_clock::now() - io_start)
                 .count());
@@ -401,6 +445,8 @@ static exec::task< void > __handle_io_async(ublksrv_queue const* q, ublk_io_data
         if (result >= 0) bytes_transferred = static_cast< uint32_t >(iov.iov_len);
     }
 
+    if (io->_retired) co_return;
+    io->_retired = true;
     qs->tgt->metrics.record_queue_depth_change(q, op, false);
     if (bytes_transferred > 0) qs->tgt->metrics.record_io_bytes(op, bytes_transferred);
 
@@ -625,11 +671,36 @@ ublkpp_tgt ublkpp_tgt_test_peer::make(disk_handle dev) {
 }
 void ublkpp_tgt_test_peer::try_drain(ublkpp_tgt& tgt) { tgt._p->try_drain(); }
 UblkIOMetrics& ublkpp_tgt_test_peer::metrics(ublkpp_tgt& tgt) { return tgt._p->metrics; }
+void ublkpp_tgt_test_peer::drain_for_removal(ublkpp_tgt& tgt) { tgt._p->drain_for_removal("test"); }
+std::string_view ublkpp_tgt_test_peer::io_gate(ublkpp_tgt& tgt) {
+    switch (tgt._p->gate()) {
+    case ublkpp_tgt_impl::io_gate::serve:
+        return "serve";
+    case ublkpp_tgt_impl::io_gate::drop:
+        return "drop";
+    case ublkpp_tgt_impl::io_gate::fail:
+        return "fail";
+    }
+    return "?";
+}
+
+// STOP_DEV blocks uninterruptibly until every request this server holds completes, so a request stuck in the backend
+// would leave the process unkillable there; waiting here keeps it killable (UBLK_F_USER_RECOVERY then requeues).
+void ublkpp_tgt_impl::drain_for_removal(std::string const& str_id) {
+    _removing.store(true, std::memory_order_seq_cst);
+    metrics.wait_until_idle(std::chrono::milliseconds{10}, std::chrono::seconds{10},
+                            [&str_id](std::chrono::milliseconds waited) {
+                                TLOGW("{}: waited {} s for in-flight I/O before stopping it; SIGKILL leaves the "
+                                      "device for a next daemon",
+                                      str_id, waited.count() / 1000)
+                            });
+}
 
 void ublkpp_tgt_impl::destroy() {
     auto const str_id = fmt::format("Device {} [uuid:{}]", device_path.native(), to_string(volume_uuid));
     // First send a signal to stop the ublk device and exit all I/O queues
     if (ublk_dev) {
+        drain_for_removal(str_id);
         TLOGD("Stopping {}", str_id)
         ublksrv_ctrl_stop_dev(ctrl_dev);
     }

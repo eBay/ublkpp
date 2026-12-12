@@ -55,6 +55,74 @@ struct TrackedDisk : ublkpp::ublk_disk {
 };
 
 // ---------------------------------------------------------------------------
+// Removal: wait_until_idle() and the removal gate
+// ---------------------------------------------------------------------------
+
+TEST(ShutdownDrain, WaitUntilIdleReturnsAtOnceWhenIdle) {
+    ublkpp::UblkIOMetrics m{"test-shutdown-wait-1"};
+    int reports = 0;
+    m.wait_until_idle(std::chrono::milliseconds{1}, std::chrono::milliseconds{1},
+                      [&reports](std::chrono::milliseconds) { ++reports; });
+    EXPECT_EQ(reports, 0);
+}
+
+TEST(ShutdownDrain, WaitUntilIdleWaitsForTheLastInFlightOpAndReports) {
+    ublkpp::UblkIOMetrics m{"test-shutdown-wait-2"};
+    m._queued_writes.fetch_add(1, std::memory_order_seq_cst);
+    std::atomic< int > reports{0};
+    std::thread completer([&m, &reports] {
+        while (reports.load() < 2)
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        m._queued_writes.fetch_sub(1, std::memory_order_seq_cst);
+    });
+    m.wait_until_idle(std::chrono::milliseconds{1}, std::chrono::milliseconds{5},
+                      [&reports](std::chrono::milliseconds) { reports.fetch_add(1); });
+    completer.join();
+    EXPECT_TRUE(m.all_idle());
+    EXPECT_GE(reports.load(), 2);
+}
+
+// remove() fails new I/O while it waits, so steady traffic can't keep it from ever stopping the device; a shutdown's
+// drop still wins, as before.
+TEST(RemovalGate, ServesUntilRemovalThenFails) {
+    std::atomic< int > destroy_count{0};
+    auto tgt = ublkpp::ublkpp_tgt_test_peer::make(std::make_shared< TrackedDisk >(destroy_count));
+    EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::io_gate(tgt), "serve");
+    ublkpp::ublkpp_tgt_test_peer::drain_for_removal(tgt);
+    EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::io_gate(tgt), "fail");
+    tgt.begin_shutdown();
+}
+
+TEST(RemovalGate, ClosesBeforeWaitingForInFlightIo) {
+    std::atomic< int > destroy_count{0};
+    auto tgt = ublkpp::ublkpp_tgt_test_peer::make(std::make_shared< TrackedDisk >(destroy_count));
+    auto& m = ublkpp::ublkpp_tgt_test_peer::metrics(tgt);
+    m._queued_writes.fetch_add(1, std::memory_order_seq_cst);
+    std::atomic< bool > drained{false};
+    std::thread remover([&] {
+        ublkpp::ublkpp_tgt_test_peer::drain_for_removal(tgt);
+        drained.store(true);
+    });
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (ublkpp::ublkpp_tgt_test_peer::io_gate(tgt) != "fail" && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::io_gate(tgt), "fail");
+    EXPECT_FALSE(drained.load());
+    m._queued_writes.fetch_sub(1, std::memory_order_seq_cst);
+    remover.join();
+    EXPECT_TRUE(drained.load());
+    tgt.begin_shutdown();
+}
+
+TEST(RemovalGate, ShutdownDropWinsOverRemovalFail) {
+    std::atomic< int > destroy_count{0};
+    auto tgt = ublkpp::ublkpp_tgt_test_peer::make(std::make_shared< TrackedDisk >(destroy_count));
+    ublkpp::ublkpp_tgt_test_peer::drain_for_removal(tgt);
+    tgt.begin_shutdown();
+    EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::io_gate(tgt), "drop");
+}
+
+// ---------------------------------------------------------------------------
 // Shutdown drain: all_idle() predicate
 // ---------------------------------------------------------------------------
 

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include <sisl/metrics/metrics.hpp>
@@ -66,6 +68,10 @@ struct UblkIOMetrics : public sisl::MetricsGroup {
         return _queued_reads.load(std::memory_order_seq_cst) == 0 &&
             _queued_writes.load(std::memory_order_seq_cst) == 0 && _queued_other.load(std::memory_order_seq_cst) == 0;
     }
+
+    // Blocks until all_idle(), checking every `poll`, and calls `still_waiting(waited)` every `report_every`.
+    void wait_until_idle(std::chrono::milliseconds poll, std::chrono::milliseconds report_every,
+                         std::function< void(std::chrono::milliseconds waited) > const& still_waiting) const;
 };
 
 } // namespace ublkpp

@@ -25,6 +25,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.44.0] - Unreleased
 
+### Fixed
+
+- **Removing a target no longer hangs for good when I/O is stuck in the backing device.** `ublkpp_tgt::remove()` issued
+  `STOP_DEV` straight away, and the kernel waits there for every request the server holds; only a queue thread can
+  complete one. With an op stuck (a CRAFT write whose members are down or not answering), the thread stayed in D
+  state, and the process couldn't be killed: its exit waited on the same kernel worker. `remove()` now waits for
+  in-flight I/O first (`UblkIOMetrics::wait_until_idle()`, a warning every 10 s), in userspace, where a signal still ends
+  the process and the kernel requeues the held requests for a next daemon. New I/O fails with `-EIO` from then on (a
+  removal gate), so steady traffic can't keep the wait from ending. Found by block_hammer (BH-022).
+
 ### Added
 
 - **A craft disk logs in again when its session ends under it.** `craft_disk::set_relogin_policy(disk, policy)`:

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <filesystem>
 #include <memory>
+#include <string>
 
 #include <boost/uuid/uuid.hpp>
 
@@ -68,9 +69,17 @@ struct ublkpp_tgt_impl {
     std::atomic< bool > _device_reset_done{false};
     std::atomic< bool > _drain_complete{false};
 
+    // Set by drain_for_removal() so new ops fail instead of keeping its wait for in-flight I/O from ending.
+    std::atomic< bool > _removing{false};
+
+    // What __handle_io_async does with a new op: the shutdown gate (drop) wins over the removal gate (fail).
+    enum class io_gate { serve, drop, fail };
+    io_gate gate() const;
+
     ublkpp_tgt_impl(boost::uuids::uuid const& vol_id, std::shared_ptr< ublk_disk > d);
     ~ublkpp_tgt_impl();
     void destroy();
+    void drain_for_removal(std::string const& str_id);
     // Assigns device = {} if all counters are zero and the CAS has not fired yet.
     // Called by queue threads after decrementing counters; exposed for testing.
     void try_drain();
