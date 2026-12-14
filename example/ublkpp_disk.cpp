@@ -33,6 +33,9 @@ SISL_OPTION_GROUP(
      cxxopts::value< bool >()->default_value("false"), ""),
     (server_config_file, "", "server_config_file", "Server configuration json (optional)",
      ::cxxopts::value< std::string >()->default_value(""), "<file>"),
+    (craft_relogin, "", "craft_relogin",
+     "CRAFT over TCP: log in again when the session ends under the device (STALE_TERM) instead of failing its IO",
+     cxxopts::value< bool >()->default_value("false")->implicit_value("true"), ""),
     (device_id, "", "device_id", "Recover existing device", cxxopts::value< int32_t >()->default_value("-1"),
      "<ublkid>"),
     (assume_clean, "", "assume_clean",
@@ -197,6 +200,8 @@ Result create_craft_tcp(boost::uuids::uuid const& id, std::string const& server_
         dev = ublkpp::make_craft_disk_tcp(std::move(members), id);
     } catch (std::runtime_error const& e) { LOGERROR("craft_tcp disk create failed: {}", e.what()) }
     if (!dev) return std::unexpected(std::make_error_condition(std::errc::operation_not_permitted));
+    // No control plane to ask whether this host still owns the volume: the flag is the whole policy.
+    if (SISL_OPTIONS["craft_relogin"].as< bool >()) ublkpp::craft_disk::set_relogin_policy(*dev, [] { return true; });
     return _run_target(id, std::move(dev));
 }
 
