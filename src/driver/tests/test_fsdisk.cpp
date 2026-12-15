@@ -538,6 +538,9 @@ TEST(FSDiskConstructor, LargeFile) {
 // 0 bytes; FSDisk must convert the positive-but-short completion to -EIO rather than let it
 // propagate (upstream it would become a front-aligned partial completion over unfilled buffer).
 // This is the same shape as the production hazard (backing device serving less than requested).
+// On kernel <= 5.4 a buffered (non-O_DIRECT) file, e.g. on tmpfs, skips io_uring for the synchronous
+// fallback (k_buffered_uring_broken in fs_disk.cpp): the short read is caught there and -EIO completes
+// inline with no SQE queued. Either way the IO must complete with -EIO.
 TEST_F(FSDiskTest, AsyncShortReadAtEOFReturnsEIO) {
     auto disk = ublkpp::make_fs_disk(test_file_path);
     ASSERT_EQ(truncate(test_file_path.c_str(), TEST_FILE_SIZE / 2), 0);
@@ -547,7 +550,7 @@ TEST_F(FSDiskTest, AsyncShortReadAtEOFReturnsEIO) {
     auto res = mock.submit_io(0, UBLK_IO_OP_READ, (TEST_FILE_SIZE / 2) >> ublkpp::SECTOR_SHIFT,
                               4096 >> ublkpp::SECTOR_SHIFT, mock.io_buf(0));
     ASSERT_TRUE(res);
-    EXPECT_EQ(res.value(), 1u);
+    EXPECT_LE(res.value(), 1u) << "one SQE on io_uring, or none when the sync fallback completed it inline";
 
     auto completions = mock.poll(1, std::chrono::milliseconds{5000});
     ASSERT_EQ(completions.size(), 1u);
