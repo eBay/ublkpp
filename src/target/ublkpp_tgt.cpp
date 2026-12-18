@@ -481,6 +481,18 @@ static int handle_io_async(ublksrv_queue const* q, ublk_io_data const* data) {
     return 0;
 }
 
+// The kernel's IORING_MAX_ENTRIES; io_uring_setup fails with -EINVAL above it. Not exported to userspace.
+constexpr uint64_t k_max_ring_entries = 32768;
+
+// A capped ring still serves every in-flight IO: SQE allocation submits when the SQ is full (next_sqe).
+static unsigned int queue_ring_depth(unsigned int const qd, size_t const max_sqes_per_io) {
+    auto const wanted = uint64_t{qd} * (max_sqes_per_io + 1) + 1;
+    if (wanted <= k_max_ring_entries) return static_cast< unsigned int >(wanted);
+    TLOGI("io_uring ring depth capped from {} to {} [qd:{}, max_sqes_per_io:{}]", wanted, k_max_ring_entries, qd,
+          max_sqes_per_io)
+    return static_cast< unsigned int >(k_max_ring_entries);
+}
+
 // Called in the context of start by ublksrv_dev_init()
 static int init_tgt(ublksrv_dev* dev, int, int, char*[]) {
     // Find the registered disk in the disk map and set the tgt_data
@@ -514,7 +526,7 @@ static int init_tgt(ublksrv_dev* dev, int, int, char*[]) {
     // +1 total for the idle probe timeout SQE, which may still be in-flight when I/O resumes.
     auto const max_sqes = ublk_disk->prepare(nullptr, 0).max_sqes_per_io;
     auto const qd = static_cast< unsigned int >(ublksrv_ctrl_get_dev_info(cdev)->queue_depth);
-    ublksrv_tgt->tgt_ring_depth = qd * (static_cast< unsigned int >(max_sqes) + 1) + 1;
+    ublksrv_tgt->tgt_ring_depth = queue_ring_depth(qd, max_sqes);
 
     // iouring FD 0 is reserved for the ublkc device; prepare is called per queue in init_queue.
     // NOTE: if future disks export non-empty FDs they must be registered here (before ublksrv_queue_init
@@ -672,6 +684,9 @@ ublkpp_tgt ublkpp_tgt_test_peer::make(disk_handle dev) {
 void ublkpp_tgt_test_peer::try_drain(ublkpp_tgt& tgt) { tgt._p->try_drain(); }
 UblkIOMetrics& ublkpp_tgt_test_peer::metrics(ublkpp_tgt& tgt) { return tgt._p->metrics; }
 void ublkpp_tgt_test_peer::drain_for_removal(ublkpp_tgt& tgt) { tgt._p->drain_for_removal("test"); }
+unsigned int ublkpp_tgt_test_peer::ring_depth(unsigned int qd, size_t max_sqes_per_io) {
+    return queue_ring_depth(qd, max_sqes_per_io);
+}
 std::string_view ublkpp_tgt_test_peer::io_gate(ublkpp_tgt& tgt) {
     switch (tgt._p->gate()) {
     case ublkpp_tgt_impl::io_gate::serve:

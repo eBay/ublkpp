@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.44.2] - Unreleased
+
+### Fixed
+
+- **A RAID0 over CRAFT disks now attaches**: each queue's io_uring ring is sized to hold every SQE the queue
+  depth can put in flight, and RAID0 adds up its legs, so a 3-partition CRAFT volume asked for 49,281 entries at
+  queue depth 128. The kernel refuses more than 32,768 (`IORING_MAX_ENTRIES`), so queue setup failed with -EINVAL
+  and the device never started. The ring depth is now capped at 32,768, and the cap is logged when it applies. A
+  full submission queue is already handled by submitting before taking another SQE, so a capped ring serves the
+  same IO.
+
 ## [0.44.1] - Unreleased
 
 ### Fixed
