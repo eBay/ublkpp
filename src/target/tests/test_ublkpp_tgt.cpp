@@ -333,6 +333,16 @@ TEST(ShutdownDrain, ConcurrentTryDrainFiresDeviceResetExactlyOnce) {
     EXPECT_EQ(destroy_count.load(), 1);
 }
 
+TEST(RingDepth, OneCraftLegFitsUncapped) { EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::ring_depth(128, 128), 16513u); }
+
+TEST(RingDepth, ThreeCraftLegRaid0IsCappedAtKernelMax) {
+    EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::ring_depth(128, 3 * 128), 32768u);
+}
+
+TEST(RingDepth, ExactlyKernelMaxIsKept) { EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::ring_depth(151, 216), 32768u); }
+
+TEST(RingDepth, OneOverKernelMaxIsCapped) { EXPECT_EQ(ublkpp::ublkpp_tgt_test_peer::ring_depth(128, 255), 32768u); }
+
 // ---------------------------------------------------------------------------
 // apply_op_for_test: verifies op → counter routing without a live queue
 // ---------------------------------------------------------------------------

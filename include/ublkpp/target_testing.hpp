@@ -3,6 +3,7 @@
 // Include this file ONLY in test targets. It is not part of the installed ublkpp package
 // (excluded from the conan package() step).
 
+#include <cstddef>
 #include <string_view>
 
 #include "ublkpp/target.hpp"
@@ -31,6 +32,9 @@ struct ublkpp_tgt_test_peer {
 
     // What a new op would meet in __handle_io_async: "serve", "drop" (shutdown) or "fail" (removal).
     static std::string_view io_gate(ublkpp_tgt& tgt);
+
+    // The io_uring ring depth init_tgt gives each queue of a device with this queue depth and backing disk.
+    static unsigned int ring_depth(unsigned int qd, size_t max_sqes_per_io);
 };
 
 } // namespace ublkpp
